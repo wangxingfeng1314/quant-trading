@@ -1,4 +1,5 @@
 """pytest 共享夹具"""
+import os
 import sys
 from pathlib import Path
 import pandas as pd
@@ -8,6 +9,58 @@ import pytest
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_isolated_test_db(tmp_path_factory):
+    """为整套测试提供隔离且已建表的临时 SQLite 数据库。
+
+    CI 环境（全新拉取代码）下不存在本地 data/quant.db；若未初始化表结构，
+    直接查询默认库的测试会触发 `no such table: daily_price`，同时隔离库
+    也能避免测试污染本地真实数据库。
+    """
+    db_dir = tmp_path_factory.mktemp("quant_test_db")
+    db_path = db_dir / "quant.db"
+    prev_env = os.environ.get("DB_PATH")
+    os.environ["DB_PATH"] = str(db_path)
+
+    import core.config as cfg
+    import data.storage as st
+
+    prev_cfg_db = cfg.DB_PATH
+    prev_st_db = st.DB_PATH
+    prev_lock = st._LOCK_FILE
+
+    conn = getattr(st._thread_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        st._thread_local.conn = None
+
+    cfg.DB_PATH = db_path
+    st.DB_PATH = db_path
+    st._LOCK_FILE = db_dir / ".update.lock"
+    st.init_db()
+
+    try:
+        yield db_path
+    finally:
+        conn = getattr(st._thread_local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            st._thread_local.conn = None
+        cfg.DB_PATH = prev_cfg_db
+        st.DB_PATH = prev_st_db
+        st._LOCK_FILE = prev_lock
+        if prev_env is None:
+            os.environ.pop("DB_PATH", None)
+        else:
+            os.environ["DB_PATH"] = prev_env
 
 
 @pytest.fixture(autouse=True)

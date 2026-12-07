@@ -10,6 +10,7 @@
 import sqlite3          # SQLite 数据库驱动
 import json             # JSON 序列化（用于 equity_curve 等复杂字段）
 import os               # 文件路径/环境变量/锁文件
+import socket           # 主机名识别（区分跨容器 PID 命名空间）
 import time             # 休眠
 import logging          # 日志记录
 import threading        # 线程本地存储（连接池）
@@ -22,7 +23,7 @@ from typing import Optional            # 类型提示
 import pandas as pd     # 数据处理
 
 # 从配置加载数据库路径
-from core.config import DB_PATH
+from core.config import DB_PATH, SQLITE_TIMEOUT
 
 
 # ============================================================
@@ -144,9 +145,11 @@ def acquire_update_lock(timeout: int = None, max_stale_seconds: int = None) -> b
 
     while time.time() < deadline:
         try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
             os.mkdir(str(lock_path))  # 原子操作：目录不存在则创建成功
             meta = {
                 "pid": os.getpid(),
+                "hostname": socket.gethostname(),
                 "created_at": time.time(),
                 "created_str": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "owner_token": uuid.uuid4().hex,
@@ -168,10 +171,14 @@ def acquire_update_lock(timeout: int = None, max_stale_seconds: int = None) -> b
             meta = _read_lock_meta(lock_path)
             if meta is not None:
                 holder_pid = meta.get("pid", 0)
+                holder_host = meta.get("hostname")
+                same_host = (not holder_host) or (holder_host == socket.gethostname())
                 created_at = meta.get("created_at", 0)
                 age = time.time() - created_at
-                # 1. 持有者进程已不存在；或 2. 存活时间超过 max_stale_seconds
-                if (holder_pid and not _is_pid_running(holder_pid)) or (age > max_stale_seconds):
+                # 1. 同主机(或容器)下持有者进程已不存在；或 2. 存活时间超过 max_stale_seconds
+                # 跨容器共享卷时不同容器拥有各自 PID 命名空间，不可用本容器 os.kill 判断他容器进程生死
+                pid_dead = bool(holder_pid and same_host and not _is_pid_running(holder_pid))
+                if pid_dead or (age > max_stale_seconds):
                     logger.warning(
                         f"检测到陈旧更新锁: PID={holder_pid}, 已持有 {age:.0f}s "
                         f"(阈值 {max_stale_seconds}s)，正在执行自动回收..."
@@ -247,7 +254,8 @@ _thread_local = threading.local()
 def _create_connection() -> sqlite3.Connection:
     """创建一个新的 SQLite 连接并设置 PRAGMA"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), timeout=5.0)
+    conn = sqlite3.connect(str(DB_PATH), timeout=SQLITE_TIMEOUT)
+    conn.execute(f"PRAGMA busy_timeout={int(SQLITE_TIMEOUT * 1000)}")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     return conn

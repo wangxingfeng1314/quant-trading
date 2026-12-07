@@ -1,0 +1,12 @@
+x-build-config: &build-config
+  context: .
+  dockerfile: Dockerfile
+  args:
+    PIP_INDEX_URL: "${PIP_INDEX_URL:-}"
+
+services:
+  web:
+    build: *build-config
+
+  scheduler:
+    build: *build-config

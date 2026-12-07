@@ -26,8 +26,12 @@ load_dotenv(PROJECT_ROOT / ".env")
 # ============================================================
 # 数据库配置
 # ============================================================
-DB_PATH = PROJECT_ROOT / os.getenv("DB_PATH", "data/quant.db")
-# SQLite 数据库文件路径，默认: <PROJECT_ROOT>/data/quant.db
+_db_path_env = os.getenv("DB_PATH", "data/quant.db")
+DB_PATH = Path(_db_path_env) if Path(_db_path_env).is_absolute() else (PROJECT_ROOT / _db_path_env)
+# SQLite 数据库文件路径，默认: <PROJECT_ROOT>/data/quant.db（支持绝对路径如 /app/storage/quant.db）
+
+SQLITE_TIMEOUT = float(os.getenv("SQLITE_TIMEOUT", "30.0"))
+# SQLite 连接与锁等待超时（秒），多容器并发 WAL 写入时建议 30s
 
 # ============================================================
 # Tushare Pro 数据源配置
@@ -121,10 +125,11 @@ SCHEDULER_MINUTE = int(os.getenv("SCHEDULER_MINUTE", "10"))
 # ============================================================
 # 日志目录管理
 # ============================================================
-LOG_DIR = PROJECT_ROOT / "logs"
-# 日志文件存放目录，默认 <PROJECT_ROOT>/logs/
+_log_dir_env = os.getenv("LOG_DIR", "logs")
+LOG_DIR = Path(_log_dir_env) if Path(_log_dir_env).is_absolute() else (PROJECT_ROOT / _log_dir_env)
+# 日志文件存放目录，默认 <PROJECT_ROOT>/logs/（支持绝对路径如 /app/logs）
 
-LOG_DIR.mkdir(exist_ok=True)
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 # 自动创建日志目录（如果不存在）
 
 # ============================================================

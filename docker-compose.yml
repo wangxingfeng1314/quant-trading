@@ -1,0 +1,89 @@
+x-common-logging: &common-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-common-env: &common-env
+  TZ: Asia/Shanghai
+  DB_PATH: /app/storage/quant.db
+  LOG_DIR: /app/logs
+  HTTP_PROXY: ${HTTP_PROXY:-}
+  HTTPS_PROXY: ${HTTPS_PROXY:-}
+  NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,web,scheduler}
+
+services:
+  web:
+    image: ${QUANT_IMAGE:-ghcr.io/wangxingfeng1314/quant-trading:latest}
+    container_name: quant-web
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *common-env
+      EMBEDDED_SCHEDULER: "false"
+      STREAMLIT_SERVER_ADDRESS: "0.0.0.0"
+      STREAMLIT_SERVER_PORT: "8501"
+      STREAMLIT_SERVER_HEADLESS: "true"
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+    ports:
+      - "${BIND_HOST:-0.0.0.0}:${WEB_PORT:-8501}:8501"
+    volumes:
+      - ./storage:/app/storage
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *common-logging
+
+  scheduler:
+    image: ${QUANT_IMAGE:-ghcr.io/wangxingfeng1314/quant-trading:latest}
+    container_name: quant-scheduler
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_started
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *common-env
+    command: ["python", "-m", "scheduler.service"]
+    volumes:
+      - ./storage:/app/storage
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "python", "-m", "scheduler.service", "--healthcheck"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *common-logging
+
+  caddy:
+    profiles: ["https"]
+    image: caddy:2-alpine
+    container_name: quant-caddy
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: "${DOMAIN:-localhost}"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging: *common-logging
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}

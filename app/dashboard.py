@@ -16,7 +16,7 @@ from app.st_utils import (
     cached_instrument_list, format_strategy_cn, format_direction_cn,
 )
 from data.indicators import apply_indicators
-from core.config import TUSHARE_TOKEN, TICKFLOW_API_KEY
+from core.config import DB_PATH, PROJECT_ROOT, TUSHARE_TOKEN, TICKFLOW_API_KEY
 from engine.commission import format_price
 
 
@@ -362,7 +362,11 @@ def _show_system_status():
                     clear_backtester_cache()
                     st.rerun()
     with col_b:
-        st.markdown("🏷️ 版本: v0.13.0 | 🗄️ `data/quant.db`")
+        try:
+            db_display = DB_PATH.relative_to(PROJECT_ROOT).as_posix()
+        except ValueError:
+            db_display = str(DB_PATH)
+        st.markdown(f"🏷️ 版本: v0.13.0 | 🗄️ `{db_display}`")
     with col_c:
         import json
         report = {

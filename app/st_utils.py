@@ -1,10 +1,67 @@
 """Streamlit 中文组件工具 - 替换内置组件的英文文本"""
 import calendar
 import mimetypes
+import os
 import socket
+import subprocess
+import time
 from datetime import date, datetime
 import streamlit as st
 import pandas as pd
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def get_scheduler_status_caption() -> str:
+    """获取侧边栏定时任务状态文案（兼容 Linux/Docker 心跳与 Windows 计划任务）"""
+    from core.config import SCHEDULER_ENABLED, SCHEDULER_HOUR, SCHEDULER_MINUTE
+
+    schedule_str = f"{SCHEDULER_HOUR:02d}:{SCHEDULER_MINUTE:02d}"
+
+    try:
+        from scheduler.service import read_heartbeat
+
+        meta = read_heartbeat()
+    except Exception:
+        meta = None
+
+    if meta:
+        try:
+            age = time.time() - float(meta.get("updated_at", 0))
+        except (TypeError, ValueError):
+            age = float("inf")
+        if age <= 180:
+            hb_status = meta.get("status")
+            if hb_status == "running":
+                next_raw = meta.get("next_run_time") or ""
+                if len(next_raw) >= 16 and next_raw[4] == "-":
+                    next_str = next_raw[5:16]
+                else:
+                    next_str = schedule_str
+                return f"⏰ 定时调度: 运行中 (下次 {next_str})"
+            if hb_status == "disabled":
+                return "⏰ 定时任务: 已禁用"
+
+    if _is_windows():
+        try:
+            result = subprocess.run(
+                ["schtasks", "/query", "/tn", "QuantTrading-DataUpdate", "/fo", "LIST", "/v"],
+                capture_output=True, text=True, timeout=3,
+            )
+            if result.returncode == 0:
+                for line in result.stdout.split("\n"):
+                    if "下次运行时间" in line or "状态" in line:
+                        return f"⏰ {line.strip()}"
+                return f"⏰ 定时任务: {schedule_str} 每日执行"
+            return "⏰ 定时任务: 未配置"
+        except Exception:
+            return f"⏰ 定时任务: {schedule_str} 每日执行"
+
+    if not SCHEDULER_ENABLED:
+        return "⏰ 定时任务: 已禁用"
+    return f"⏰ 定时任务: 调度服务未运行 (计划 {schedule_str})"
 
 
 def register_static_mimetypes():

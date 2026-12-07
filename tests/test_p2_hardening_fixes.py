@@ -211,7 +211,7 @@ def test_scan_and_notify_is_idempotent(monkeypatch):
     assert len(sent) == 1, "Windows 计划任务与 APScheduler 双入口当日只应推一次"
 
 
-def test_scheduler_log_handler_not_duplicated(monkeypatch):
+def test_scheduler_log_handler_not_duplicated(monkeypatch, tmp_path):
     import scheduler
 
     class FakeScheduler:
@@ -232,6 +232,7 @@ def test_scheduler_log_handler_not_duplicated(monkeypatch):
         def shutdown(self, **kwargs):
             pass
 
+    monkeypatch.setattr(scheduler, "LOG_DIR", tmp_path)
     monkeypatch.setattr(scheduler, "BackgroundScheduler", FakeScheduler)
     monkeypatch.setattr(scheduler, "SCHEDULER_ENABLED", True)
     root = logging.getLogger()

@@ -116,24 +116,10 @@ _ensure_db_initialized()
 def _cached_db_overview():
     return get_daily_count(), len(get_watchlist()), check_db_integrity()
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=60)
 def _cached_schtasks_caption():
-    import subprocess
-    from core.config import SCHEDULER_HOUR, SCHEDULER_MINUTE
-    schedule_str = f"{SCHEDULER_HOUR:02d}:{SCHEDULER_MINUTE:02d}"
-    try:
-        result = subprocess.run(
-            ["schtasks", "/query", "/tn", "QuantTrading-DataUpdate", "/fo", "LIST", "/v"],
-            capture_output=True, text=True, timeout=3,
-        )
-        if result.returncode == 0:
-            for line in result.stdout.split("\n"):
-                if "下次运行时间" in line or "状态" in line:
-                    return f"⏰ {line.strip()}"
-            return f"⏰ 定时任务: {schedule_str} 每日执行"
-        return "⏰ 定时任务: 未配置"
-    except Exception:
-        return f"⏰ 定时任务: {schedule_str} 每日执行"
+    from app.st_utils import get_scheduler_status_caption
+    return get_scheduler_status_caption()
 
 # ============================================================
 # 页面路由表与 URL 映射定义

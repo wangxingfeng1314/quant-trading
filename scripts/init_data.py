@@ -35,7 +35,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 sys.path.insert(0, str(PROJECT_ROOT))  # 确保能 import 项目模块
 
 # ---------- 导入数据模块 ----------
-from core.config import DATA_START_DATE                     # 数据起始日期
+from core.config import DATA_START_DATE, DB_PATH, LOG_DIR    # 配置项
 from data.storage import (init_db, save_stock_list, save_daily, get_instrument_list,
                           get_latest_date, get_watchlist, save_etf_list,
                           check_split_dividend_anomaly, align_volume_unit)
@@ -49,13 +49,14 @@ from data.storage import save_index_daily                   # 指数数据存储
 # ---------- 日志配置 ----------
 # 同时输出到控制台(StreamHandler)和日志文件(RotatingFileHandler)
 # 日志文件每 5MB 轮转一次，保留 3 份备份
+LOG_DIR.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.StreamHandler(),
         logging.handlers.RotatingFileHandler(
-            PROJECT_ROOT / "logs" / "init_data.log",
+            LOG_DIR / "init_data.log",
             maxBytes=5*1024*1024,   # 5MB
             backupCount=3,          # 保留3份历史日志
             encoding="utf-8",
@@ -526,7 +527,7 @@ def main():
 
     logger.info("=" * 50)
     logger.info(f"数据下载完成！成功: {success_count}, 失败: {fail_count}")
-    logger.info(f"数据库路径: {PROJECT_ROOT / 'data' / 'quant.db'}")
+    logger.info(f"数据库路径: {DB_PATH}")
 
     # ---------- Step 5: 下载大盘指数数据 ----------
     logger.info("=" * 50)

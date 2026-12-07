@@ -6,7 +6,9 @@
     多数据源 · 策略回测 · 信号扫描 · 一键跟单
     <br />
     <br />
-    <a href="#-快速启动"><strong>🚀 快速启动 »</strong></a>
+    <a href="#-一键-docker-部署推荐"><strong>🐳 一键 Docker 部署 »</strong></a>
+    ·
+    <a href="#-快速启动"><strong>🚀 本地快速启动 »</strong></a>
     ·
     <a href="#-功能页面"><strong>📖 功能指南 »</strong></a>
     ·
@@ -15,9 +17,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.4.6-blue" alt="version" />
+  <img src="https://img.shields.io/badge/version-v0.13.0-blue" alt="version" />
   <img src="https://img.shields.io/badge/python-3.11-green" alt="python" />
-  <img src="https://img.shields.io/badge/tests-297%20passed-brightgreen" alt="tests" />
+  <img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white" alt="docker" />
+  <img src="https://img.shields.io/badge/tests-379%20passed-brightgreen" alt="tests" />
   <img src="https://img.shields.io/badge/streamlit-1.58-red" alt="streamlit" />
 </p>
 
@@ -25,6 +28,7 @@
 
 ## 📋 目录
 
+- [🐳 一键 Docker 部署（推荐）](#-一键-docker-部署推荐)
 - [🚀 快速启动](#-快速启动)
 - [💡 设计理念](#-设计理念)
 - [📖 功能页面](#-功能页面)
@@ -37,6 +41,57 @@
 - [🏗️ 系统架构](#️-系统架构)
 - [➕ 添加新策略](#-添加新策略)
 - [📜 Changelog](#-changelog)
+
+---
+
+## 🐳 一键 Docker 部署（推荐）
+
+支持 **x86_64 (AMD64)** 与 **ARM64 (甲骨文云 Ampere A1 / Apple Silicon)**，开箱即用。
+
+### 方式一：一行命令全自动安装（Linux 云服务器推荐）
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/wangxingfeng1314/quant-trading/master/install.sh)
+```
+
+脚本将自动检测系统架构与内存、安装 Docker（如未安装）、引导配置端口/登录密码/TickFlow Key/HTTPS 域名，并拉取 GHCR 预构建镜像启动。
+
+### 方式二：单容器 `docker run` 极速体验
+
+一个容器同时包含 **Streamlit Web + 每日定时调度服务**（适合快速尝鲜或个人 NAS）：
+
+```bash
+docker run -d \
+  --name quant-trading \
+  --restart unless-stopped \
+  -p 8501:8501 \
+  -e TZ=Asia/Shanghai \
+  -e TICKFLOW_API_KEY=your_key_here \
+  -e APP_AUTH_ENABLED=true \
+  -e APP_AUTH_PASSWORD=your_strong_password \
+  -v "$(pwd)/storage:/app/storage" \
+  -v "$(pwd)/logs:/app/logs" \
+  ghcr.io/wangxingfeng1314/quant-trading:latest
+```
+
+### 方式三：Docker Compose 部署（生产推荐，Web 与调度解耦）
+
+无需克隆源码，仅下载编排文件即可启动；如需本地源码构建可附加 `docker-compose.build.yml`：
+
+```bash
+# A. 直接拉取 GHCR 预构建镜像启动（零克隆）
+mkdir -p quant-trading && cd quant-trading
+curl -fsSLO https://raw.githubusercontent.com/wangxingfeng1314/quant-trading/master/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/wangxingfeng1314/quant-trading/master/.env.example
+curl -fsSLO https://raw.githubusercontent.com/wangxingfeng1314/quant-trading/master/deploy.sh
+chmod +x deploy.sh && ./deploy.sh init && ./deploy.sh up
+
+# B. 或克隆源码本地构建（适合二次开发）
+git clone https://github.com/wangxingfeng1314/quant-trading.git && cd quant-trading
+./deploy.sh init && ./deploy.sh up --build
+```
+
+> 📖 甲骨文云（Oracle Cloud）防火墙放行、1GB 内存 Swap 优化、本地数据库迁移与 Caddy 自动 HTTPS 详见：[甲骨文云 Docker 部署指南](docs/DEPLOY_ORACLE_CLOUD.md)
 
 ---
 
