@@ -302,9 +302,9 @@ def _show_run_backtest():
                         dc1, dc2, dc3 = st.columns(3)
                         with dc1:
                             stock_weight_pct = st.slider(
-                                "个股滚动舱位占比 (%)", 30, 80, 60, 5,
+                                "个股滚动舱位占比 (%)", 30, 80, 40, 5,
                                 key="bt_dual_stock_pct",
-                                help="其余资金 (1 - 个股占比) 自动分配给多资产 ETF 动量轮动子舱",
+                                help="其余资金 (1 - 个股占比) 自动分配给多资产 ETF 动量轮动子舱（默认 40% 个股 + 60% ETF 轮动）",
                             )
                         with dc2:
                             etf_rb_days = st.selectbox(
@@ -568,7 +568,7 @@ def _show_run_backtest():
                     key="bt_max_corr", help="候选股与当前持仓股过去60个交易日收益率相关性高于该阈值时放弃开仓",
                 )
                 cash_yield_annual = st.number_input(
-                    "闲置现金年化收益 (%, 如银华日利 1.8)", value=0.0, min_value=0.0, max_value=8.0, step=0.2,
+                    "闲置现金年化收益 (%, 如银华日利 1.8)", value=1.8, min_value=0.0, max_value=8.0, step=0.2,
                     key="bt_cash_yield", help="每日按年化利率/252为未占用现金计提货币基金理财收益",
                 )
 

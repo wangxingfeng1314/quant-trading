@@ -1580,7 +1580,7 @@ def run_dual_sleeve_backtest(
     etf_universe: list,
     start_date: str,
     end_date: str,
-    stock_weight: float = 0.6,
+    stock_weight: float = 0.4,
     rebalance_months: int = 12,
     train_lookback_years: int = 3,
     etf_lookback: int = 20,

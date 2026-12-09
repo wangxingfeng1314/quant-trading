@@ -725,6 +725,17 @@ def calc_signal_forward_return(
     return ((sell_eff - buy_eff) / ep) * 100.0
 
 
+def _filter_signals_by_active_strategies(signals_df: pd.DataFrame, active_only: bool = True) -> pd.DataFrame:
+    """过滤历史已下线策略的信号记录（保留当前 STRATEGY_REGISTRY 与 ensemble_* 组合策略）。"""
+    if not active_only or signals_df is None or signals_df.empty or "strategy" not in signals_df.columns:
+        return signals_df
+    active_set = set(STRATEGY_REGISTRY.keys())
+    mask = signals_df["strategy"].astype(str).apply(
+        lambda s: s.strip() in active_set or s.strip().startswith("ensemble_")
+    )
+    return signals_df[mask].copy()
+
+
 def _show_signal_validation():
     """信号回测验证 - 信号发布后N日涨跌幅统计"""
     from engine.commission import round_price
@@ -752,14 +763,18 @@ def _show_signal_validation():
             index=0,
             key="sv_exec_mode",
         )
-    sv_c1, sv_c2 = st.columns(2)
+    sv_c1, sv_c2, sv_c3 = st.columns(3)
     with sv_c1:
         skip_high_open = st.checkbox("实盘风控过滤：次日跳空高开 > 3% 不追高", value=True, key="sv_skip_gap")
     with sv_c2:
         deduct_cost = st.checkbox("扣除双边交易摩擦成本（佣金/印花税/滑点）", value=True, key="sv_deduct_cost")
+    with sv_c3:
+        active_only = st.checkbox("仅统计当前启用策略（过滤历史下线策略）", value=True, key="sv_active_only")
 
     strategy = "" if strategy_filter == "全部" else strategy_filter
     signals_df = get_signals(strategy=strategy, limit=500)
+    if strategy_filter == "全部":
+        signals_df = _filter_signals_by_active_strategies(signals_df, active_only=active_only)
 
     if signals_df.empty:
         st.info("暂无信号记录")

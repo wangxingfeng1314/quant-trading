@@ -8,6 +8,7 @@
 """
 import logging
 from datetime import datetime
+import numpy as np
 import pandas as pd
 
 from data.storage import (
@@ -85,9 +86,82 @@ def _split_oos_window(dates: list):
     return dates[:cut], dates[cut:]
 
 
+def _extract_subperiod_metrics(res, recent_start: str) -> dict | None:
+    """从已完成的训练段回测结果中切片计算后半程近窗指标（零额外回测开销，且严格零前视）。"""
+    eq = getattr(res, "equity_curve", None) or []
+    if not eq or not isinstance(eq[0], dict) or "date" not in eq[0] or "equity" not in eq[0]:
+        return None
+    sub_eq = [p for p in eq if _norm_date(p["date"]) >= recent_start]
+    if len(sub_eq) < 20:
+        return None
+    vals = np.array([float(p["equity"]) for p in sub_eq], dtype=float)
+    if vals[0] <= 0 or np.any(vals <= 0):
+        return None
+
+    tot_ret = float((vals[-1] / vals[0] - 1.0) * 100.0)
+    rets = np.diff(vals) / vals[:-1]
+    std_r = float(np.std(rets, ddof=1)) if len(rets) > 2 else 0.0
+    sh = (float(np.mean(rets)) * 252.0 - 0.02) / (std_r * float(np.sqrt(252.0))) if std_r > 1e-9 else 0.0
+    peak = np.maximum.accumulate(vals)
+    mdd = abs(float(np.min((vals - peak) / peak) * 100.0))
+
+    trades = getattr(res, "trades", None) or []
+    sub_trades = [t for t in trades if _norm_date(getattr(t, "trade_date", "")) >= recent_start]
+    sub_sells = [t for t in sub_trades if getattr(t, "direction", "") == "SELL"]
+    sells_n = len(sub_sells)
+    if sells_n > 0:
+        pnls = [float(getattr(t, "pnl", 0.0) or 0.0) for t in sub_sells]
+        wins = sum(1 for p in pnls if p > 0)
+        win_rate = wins / sells_n * 100.0
+        gp = sum(p for p in pnls if p > 0)
+        gl = abs(sum(p for p in pnls if p < 0))
+        pf = (gp / gl) if gl > 1e-9 else (3.0 if gp > 0 else 1.0)
+    else:
+        win_rate, pf = 0.0, 1.0
+
+    return {
+        "total_return": tot_ret,
+        "win_rate": win_rate,
+        "trades": len(sub_trades),
+        "sells": sells_n,
+        "mdd": mdd,
+        "sharpe": sh,
+        "profit_factor": pf,
+    }
+
+
+def _score_strategy_metrics(m: dict, atr_bucket: str, s_name: str) -> float:
+    """对单段回测指标计算带小样本贝叶斯收缩的综合效用评分。"""
+    sells = int(m.get("sells", 0) or 0)
+    if sells == 0 and m.get("trades", 0) == 0:
+        return -1e9
+    raw_pf = min(max(float(m.get("profit_factor", 1.0)), 0.0), 3.0)
+    sample_trust = min(1.0, max(0.0, float(sells)) / 6.0)
+    eff_pf = 1.0 + (raw_pf - 1.0) * sample_trust
+    eff_ret = float(m["total_return"]) * sample_trust
+    eff_sharpe = float(m["sharpe"]) * sample_trust
+    eff_win_delta = (float(m["win_rate"]) - 45.0) * sample_trust
+    low_sample_pen = -12.0 if sells < 3 else (-4.0 if sells == 3 else 0.0)
+    style_prior = 0.0
+    if atr_bucket == "low" and s_name in ("kdj_cross", "bollinger_reversal"):
+        style_prior = 2.0
+    elif atr_bucket == "high" and s_name in ("ma_cross", "signal_combo"):
+        style_prior = 2.0
+    return (
+        eff_ret * 0.85
+        + eff_sharpe * 12.0
+        + (eff_pf - 1.0) * 8.0
+        + eff_win_delta * 0.15
+        - float(m["mdd"]) * 0.55
+        + style_prior
+        + low_sample_pen
+    )
+
+
 def evaluate_stock_strategy(ts_code: str, name: str = "", industry: str = "",
                             start_date: str = "2023-01-01", end_date: str = "",
-                            preloaded_data: dict = None) -> dict:
+                            preloaded_data: dict = None,
+                            recency_weight: float = 0.5) -> dict:
     """评估单只股票/ETF最匹配的交易策略
 
     参数:
@@ -201,7 +275,7 @@ def evaluate_stock_strategy(ts_code: str, name: str = "", industry: str = "",
                    "sells": 0, "mdd": 0.0, "sharpe": 0.0,
                    "profit_factor": 1.0, "has_pf": False}
 
-    def _run(s_name: str, s_start: str, s_end: str) -> dict:
+    def _run(s_name: str, s_start: str, s_end: str, recent_start: str = ""):
         s_cls = STRATEGY_REGISTRY[s_name]
         params = {k: v.get("default", 0) for k, v in s_cls.param_schema.items()}
         rm = RiskManager.for_strategy(s_name, use_atr_stop=True)
@@ -220,7 +294,7 @@ def evaluate_stock_strategy(ts_code: str, name: str = "", industry: str = "",
         res = bt.run(save=False)
         has_pf = hasattr(res, "profit_factor")
         pf_val = float(getattr(res, "profit_factor", 1.0) or 1.0)
-        return {
+        full_m = {
             "total_return": float(res.total_return),
             "win_rate": float(res.win_rate),
             "trades": int(res.trade_count),
@@ -230,14 +304,24 @@ def evaluate_stock_strategy(ts_code: str, name: str = "", industry: str = "",
             "profit_factor": pf_val,
             "has_pf": has_pf,
         }
+        rec_m = _extract_subperiod_metrics(res, recent_start) if recent_start else None
+        return full_m, rec_m
+
+    rw = min(0.8, max(0.0, float(recency_weight or 0.0)))
+    use_recency = (rw > 0.0) and (len(train_dates) >= 80)
+    recent_start = train_dates[len(train_dates) // 2] if use_recency else ""
 
     stats = {}
+    recent_stats = {}
     strategy_candidates = ["kdj_cross", "bollinger_reversal", "ma_cross", "signal_combo"]
     for s_name in strategy_candidates:
         if s_name not in STRATEGY_REGISTRY:
             continue
         try:
-            stats[s_name] = _run(s_name, train_start, train_end)
+            full_m, rec_m = _run(s_name, train_start, train_end, recent_start=recent_start)
+            stats[s_name] = full_m
+            if rec_m is not None:
+                recent_stats[s_name] = rec_m
         except Exception as e:
             logger.warning(f"标的 {ts_code} 训练段回测策略 {s_name} 异常: {e}")
             stats[s_name] = dict(empty_stats)
@@ -249,35 +333,18 @@ def evaluate_stock_strategy(ts_code: str, name: str = "", industry: str = "",
             "details": {}, "is_backtested": False, "is_oos": False,
         }
 
-    # 综合效用评分（仅在训练段上选策略）：
-    # 全维度小样本贝叶斯收缩（抑制 1~3 笔偶然高胜率/低暴露虚假高分），并温和叠加 ATR% 风格先验
+    # 综合效用评分（严格在训练段内部完成）：
+    # 在全训练段得分基础上，直接从训练段净值/成交切片计算「训练段后半程近期窗口」加权，
+    # 零额外回测耗时且绝不前视测试段
     best_s, best_score = None, -1e12
     for s_name, m in stats.items():
-        sells = int(m.get("sells", 0) or 0)
-        if sells == 0 and m["trades"] == 0:
-            score = -1e9
-        else:
-            raw_pf = min(max(float(m.get("profit_factor", 1.0)), 0.0), 3.0)
-            sample_trust = min(1.0, max(0.0, float(sells)) / 6.0)
-            eff_pf = 1.0 + (raw_pf - 1.0) * sample_trust
-            eff_ret = float(m["total_return"]) * sample_trust
-            eff_sharpe = float(m["sharpe"]) * sample_trust
-            eff_win_delta = (float(m["win_rate"]) - 45.0) * sample_trust
-            low_sample_pen = -12.0 if sells < 3 else (-4.0 if sells == 3 else 0.0)
-            style_prior = 0.0
-            if atr_bucket == "low" and s_name in ("kdj_cross", "bollinger_reversal"):
-                style_prior = 2.0
-            elif atr_bucket == "high" and s_name in ("ma_cross", "signal_combo"):
-                style_prior = 2.0
-            score = (
-                eff_ret * 0.85
-                + eff_sharpe * 12.0
-                + (eff_pf - 1.0) * 8.0
-                + eff_win_delta * 0.15
-                - float(m["mdd"]) * 0.55
-                + style_prior
-                + low_sample_pen
-            )
+        full_score = _score_strategy_metrics(m, atr_bucket, s_name)
+        score = full_score
+        rec_m = recent_stats.get(s_name)
+        if use_recency and full_score > -1e8 and rec_m is not None:
+            if int(rec_m.get("sells", 0) or 0) > 0 or int(rec_m.get("trades", 0) or 0) > 0:
+                recent_score = _score_strategy_metrics(rec_m, atr_bucket, s_name)
+                score = (1.0 - rw) * full_score + rw * recent_score
         if score > best_score:
             best_score, best_s = score, s_name
     if best_s is None:
@@ -286,7 +353,7 @@ def evaluate_stock_strategy(ts_code: str, name: str = "", industry: str = "",
     prefix = PREFIX_MAP.get(best_s, best_s)
     # 测试段冻结策略，只用样本外业绩生成标签与理由
     try:
-        oos = _run(best_s, test_start, test_end)
+        oos, _ = _run(best_s, test_start, test_end)
     except Exception as e:
         logger.warning(f"标的 {ts_code} 样本外回测失败: {e}")
         oos = dict(empty_stats)

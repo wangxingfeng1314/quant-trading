@@ -29,6 +29,18 @@ def _to_float(val) -> Optional[float]:
         return None
 
 
+def _estimate_implied_roe(pe_ttm: Optional[float], pb: Optional[float]) -> Optional[float]:
+    """根据恒等式 ROE ≈ PB / PE_TTM 估算隐含 TTM ROE (%)，用于补全免费行情通道缺失的 ROE。"""
+    pe_v = _to_float(pe_ttm)
+    pb_v = _to_float(pb)
+    if pe_v is None or pb_v is None or pe_v <= 0 or pb_v <= 0:
+        return None
+    roe = (pb_v / pe_v) * 100.0
+    if not math.isfinite(roe) or roe <= 0 or roe > 150.0:
+        return None
+    return round(roe, 2)
+
+
 def _is_etf_code(ts_code: str) -> bool:
     code = str(ts_code or "").strip().upper()
     return code.startswith(("51", "56", "58", "15", "16"))
@@ -88,12 +100,14 @@ def _fetch_valuations_baostock(stock_codes: list[str], now_iso: str) -> dict[str
                         pe_pct = None
                         if cur_pe is not None and cur_pe > 0 and len(pos_pes) >= 20:
                             pe_pct = round(sum(1 for x in pos_pes if x <= cur_pe) / len(pos_pes) * 100.0, 1)
+                        pe_round = round(cur_pe, 2) if cur_pe is not None else None
+                        pb_round = round(cur_pb, 2) if cur_pb is not None else None
                         out[ts_code] = {
                             "ts_code": ts_code,
-                            "pe_ttm": round(cur_pe, 2) if cur_pe is not None else None,
-                            "pb": round(cur_pb, 2) if cur_pb is not None else None,
+                            "pe_ttm": pe_round,
+                            "pb": pb_round,
                             "dividend_yield": None,
-                            "roe": None,
+                            "roe": _estimate_implied_roe(pe_round, pb_round),
                             "market_cap_yi": None,
                             "pe_percentile": pe_pct,
                             "next_report_date": "",
@@ -140,12 +154,14 @@ def fetch_and_cache_valuations(ts_codes: list[str]) -> dict:
                             if dv is None:
                                 dv = _to_float(r.get("dv_ratio"))
                             mv = _to_float(r.get("total_mv"))
+                            pe_val = _to_float(r.get("pe_ttm"))
+                            pb_val = _to_float(r.get("pb"))
                             fetched_rows[code] = {
                                 "ts_code": code,
-                                "pe_ttm": _to_float(r.get("pe_ttm")),
-                                "pb": _to_float(r.get("pb")),
+                                "pe_ttm": pe_val,
+                                "pb": pb_val,
                                 "dividend_yield": dv,
-                                "roe": None,
+                                "roe": _estimate_implied_roe(pe_val, pb_val),
                                 "market_cap_yi": round(mv / 10000.0, 2) if mv is not None else None,
                                 "pe_percentile": None,
                                 "next_report_date": "",
@@ -183,7 +199,7 @@ def fetch_and_cache_valuations(ts_codes: list[str]) -> dict:
                         "pe_ttm": pe,
                         "pb": pb,
                         "dividend_yield": None,
-                        "roe": None,
+                        "roe": _estimate_implied_roe(pe, pb),
                         "market_cap_yi": round(mv / 1e8, 2) if mv is not None else None,
                         "pe_percentile": None,
                         "next_report_date": "",

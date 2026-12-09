@@ -51,8 +51,26 @@ def show():
             status = "🔴 数据严重滞后"
             help_text = "请尽快运行数据更新"
 
+        active_n = int(freshness["active_stocks"])
+        extra_rot_n = 0
+        wl_n = 0
+        try:
+            from data.storage import get_non_watchlist_stocks_with_data
+            wl_df = get_watchlist()
+            wl_n = len(wl_df) if (wl_df is not None and not wl_df.empty) else 0
+            all_non_wl = set(get_non_watchlist_stocks_with_data(exclude_rotation_etfs=False))
+            cleanable = set(get_non_watchlist_stocks_with_data(exclude_rotation_etfs=True))
+            extra_rot_n = len(all_non_wl - cleanable)
+        except Exception:
+            extra_rot_n = 0
+
+        if extra_rot_n > 0 and wl_n > 0:
+            stocks_label = f"有数据标的: {active_n} 只（自选 {wl_n} + 轮动ETF {extra_rot_n}）"
+        else:
+            stocks_label = f"有数据股票: {active_n} 只"
+
         st.caption(f"🕐 数据更新至: **{latest_date}** ({status}) "
-                   f"| 有数据股票: {freshness['active_stocks']} 只 "
+                   f"| {stocks_label} "
                    f"| 日线总量: {freshness['total_rows']:,} 条"
                    f"{' | ' + help_text if help_text else ''}")
     else:
@@ -366,7 +384,7 @@ def _show_system_status():
             db_display = DB_PATH.relative_to(PROJECT_ROOT).as_posix()
         except ValueError:
             db_display = str(DB_PATH)
-        st.markdown(f"🏷️ 版本: v0.13.0 | 🗄️ `{db_display}`")
+        st.markdown(f"🏷️ 版本: v0.14.0 | 🗄️ `{db_display}`")
     with col_c:
         import json
         report = {
