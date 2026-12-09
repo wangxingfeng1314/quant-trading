@@ -24,6 +24,18 @@ def should_embed_scheduler() -> bool:
     return val not in ("0", "false", "no", "")
 
 
+def ensure_pythonpath() -> str:
+    """确保 PROJECT_ROOT 位于 PYTHONPATH 中，避免 streamlit run 子进程找不到 app 包"""
+    root_str = str(PROJECT_ROOT)
+    current = os.environ.get("PYTHONPATH", "")
+    parts = [p for p in current.split(os.pathsep) if p] if current else []
+    if root_str not in parts:
+        parts.insert(0, root_str)
+    updated = os.pathsep.join(parts)
+    os.environ["PYTHONPATH"] = updated
+    return updated
+
+
 def build_streamlit_cmd() -> list[str]:
     """构造 Streamlit 启动命令（支持通过环境变量覆盖端口与监听地址）"""
     port = os.getenv("STREAMLIT_SERVER_PORT", "8501").strip() or "8501"
@@ -61,6 +73,7 @@ def _terminate_process(proc: subprocess.Popen, timeout: float = 10.0) -> None:
 
 def main() -> int:
     os.chdir(PROJECT_ROOT)
+    ensure_pythonpath()
     streamlit_cmd = build_streamlit_cmd()
 
     if not should_embed_scheduler():

@@ -203,6 +203,13 @@ def test_docker_launcher_config(monkeypatch):
     assert "--server.port=9000" in cmd
     assert "--server.address=127.0.0.1" in cmd
 
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    updated = launcher.ensure_pythonpath()
+    assert str(launcher.PROJECT_ROOT) in updated.split(os.pathsep)
+    assert os.environ["PYTHONPATH"] == updated
+    # 重复调用不应产生重复路径
+    assert launcher.ensure_pythonpath() == updated
+
 
 def test_docker_artifacts_validity():
     """验证 Docker 部署所需文件完整、行尾为 LF 且配置无高危陷阱"""
@@ -248,10 +255,12 @@ def test_docker_artifacts_validity():
     assert "./data:/app/data" not in compose_text, "严禁挂载 ./data:/app/data 覆盖代码包"
     assert "TZ: Asia/Shanghai" in compose_text
     assert "DB_PATH: /app/storage/quant.db" in compose_text
+    assert "PYTHONPATH: /app" in compose_text
     assert '"python", "-m", "scheduler.service"' in compose_text
 
     dockerfile_text = (root / "Dockerfile").read_text(encoding="utf-8")
     assert "EMBEDDED_SCHEDULER=true" in dockerfile_text
+    assert "PYTHONPATH=/app" in dockerfile_text
     assert "scripts/docker_launcher.py" in dockerfile_text
 
     dockerignore_text = (root / ".dockerignore").read_text(encoding="utf-8")
