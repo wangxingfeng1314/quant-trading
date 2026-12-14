@@ -17,6 +17,7 @@
 import time          # 休眠等待，用于API限速控制
 import random        # 随机数，用于请求间隔抖动(避免集中触发限流)
 import socket        # 网络请求超时保护
+import inspect       # 运行时检查第三方函数签名（兼容测试桩）
 import threading     # 线程锁（令牌桶与Baostock共享会话线程安全）
 import logging       # 日志记录
 import requests      # HTTP请求库（备用）
@@ -32,13 +33,67 @@ from data.fetcher_circuit import CircuitBreaker, TokenBucket
 from data.fetcher_base import DAILY_COLUMNS
 
 # ============================================================
-# AKShare 重试配置
+# AKShare 重试与超时配置
 #   - 免费API有频率限制，批量请求时容易触发限流
 #   - 通过指数退避重试 + 随机休眠来应对
+#   - 所有 AKShare 请求强制附加超时，防止东财/新浪丢包导致线程永久挂起
 # ============================================================
 AKSHARE_MAX_RETRIES = 3        # 单只股票请求最大重试次数
 AKSHARE_BASE_DELAY = 2.0       # 重试基础等待秒数(每次翻倍: 2s→4s→8s)
 AKSHARE_BATCH_SLEEP = 0.5      # 每只股票首次请求前的最小休眠间隔
+AKSHARE_REQUEST_TIMEOUT = 15.0 # 单次 AKShare HTTP 请求超时秒数
+
+# 线程局部默认 HTTP 超时（仅作用于当前线程显式进入 requests_timeout_guard 的调用）
+_LOCAL_REQUEST_TIMEOUT = threading.local()
+_REQUESTS_PATCH_LOCK = threading.Lock()
+_REQUESTS_PATCHED = False
+
+
+def _ensure_requests_timeout_hook():
+    """为 requests.Session.request 安装一次线程局部默认超时兜底。"""
+    global _REQUESTS_PATCHED
+    if _REQUESTS_PATCHED:
+        return
+    with _REQUESTS_PATCH_LOCK:
+        if _REQUESTS_PATCHED:
+            return
+        orig_request = requests.Session.request
+
+        def _timeout_aware_request(self, method, url, *args, **kwargs):
+            if kwargs.get("timeout") is None:
+                guarded = getattr(_LOCAL_REQUEST_TIMEOUT, "timeout", None)
+                if guarded is not None:
+                    kwargs["timeout"] = guarded
+            return orig_request(self, method, url, *args, **kwargs)
+
+        requests.Session.request = _timeout_aware_request
+        _REQUESTS_PATCHED = True
+
+
+@contextmanager
+def requests_timeout_guard(timeout: float = AKSHARE_REQUEST_TIMEOUT):
+    """在当前线程作用域内为未传 timeout 的 requests 请求强制注入默认超时。"""
+    _ensure_requests_timeout_hook()
+    prev = getattr(_LOCAL_REQUEST_TIMEOUT, "timeout", None)
+    _LOCAL_REQUEST_TIMEOUT.timeout = float(timeout)
+    try:
+        yield
+    finally:
+        _LOCAL_REQUEST_TIMEOUT.timeout = prev
+
+
+def call_akshare(fn, *args, timeout: float = AKSHARE_REQUEST_TIMEOUT, **kwargs):
+    """安全调用 AKShare 接口：若签名支持 timeout 则显式传入，同时启用线程级 HTTP 超时兜底。"""
+    call_kwargs = dict(kwargs)
+    if "timeout" not in call_kwargs:
+        try:
+            params = inspect.signature(fn).parameters
+            if "timeout" in params:
+                call_kwargs["timeout"] = float(timeout)
+        except (TypeError, ValueError):
+            pass
+    with requests_timeout_guard(timeout):
+        return fn(*args, **call_kwargs)
 
 # 初始化日志记录器（以当前模块名命名）
 logger = logging.getLogger(__name__)
@@ -252,7 +307,7 @@ def _fetch_stock_list_akshare() -> pd.DataFrame:
     """AKShare获取A股股票列表（无需Token，推荐方案）"""
     try:
         import akshare as ak                         # 延迟导入
-        df = ak.stock_info_a_code_name()             # 从AKShare获取股票代码和名称
+        df = call_akshare(ak.stock_info_a_code_name) # 从AKShare获取股票代码和名称
         df = df.rename(columns={"code": "symbol", "name": "name"})  # 列名统一
         # 根据代码前缀判断所属市场: 6/9开头→上海, 其余→深圳
         df["market"] = df["symbol"].apply(
@@ -276,12 +331,12 @@ def _fetch_stock_list_baostock() -> pd.DataFrame:
     """Baostock获取A股股票列表（最后兜底方案，复用已缓存的登录连接）"""
     try:
         import baostock as bs                         # 延迟导入
-        _ensure_bs_login()                            # 复用连接，避免每次login/logout
-        rs = bs.query_stock_basic()                   # 查询股票基本信息
-        rows = []
-        # 逐行读取查询结果（Baostock使用游标方式）
-        while rs.error_code == "0" and rs.next():
-            rows.append(rs.get_row_data())
+        with baostock_session(timeout=25.0):
+            rs = bs.query_stock_basic()               # 查询股票基本信息
+            rows = []
+            # 逐行读取查询结果（Baostock使用游标方式）
+            while rs.error_code == "0" and rs.next():
+                rows.append(rs.get_row_data())
         if not rows:                                  # 无数据
             return pd.DataFrame()
 
@@ -362,7 +417,8 @@ def _fetch_etf_daily_akshare(ts_code: str, start_date: str,
     try:
         import akshare as ak
         symbol = ts_code.split(".")[0]
-        df = ak.fund_etf_hist_em(
+        df = call_akshare(
+            ak.fund_etf_hist_em,
             symbol=symbol,
             period="daily",
             start_date=start_date,
@@ -551,12 +607,13 @@ def _fetch_daily_akshare(ts_code: str, start_date: str,
 
             # ---------- 调用 AKShare API ----------
             # stock_zh_a_hist: 获取A股历史行情，数据源为东方财富
-            df = ak.stock_zh_a_hist(
+            df = call_akshare(
+                ak.stock_zh_a_hist,
                 symbol=symbol,                     # 股票代码（纯数字）
                 period="daily",                    # 日线数据
                 start_date=start_date,             # 起始日期 YYYYMMDD
                 end_date=end_date,                 # 结束日期 YYYYMMDD
-                adjust="qfq"                       # qfq=前复权, hfq=后复权, None=不复权
+                adjust="qfq",                      # qfq=前复权, hfq=后复权, None=不复权
             )
 
             # ---------- 返回值为空则重试 ----------
@@ -783,6 +840,76 @@ def _fetch_daily_tickflow(ts_code: str, start_date: str,
 
 _BS_LOCK = threading.RLock()
 _bs_logged_in = False  # 全局登录状态标记
+_bs_eof_patched = False
+
+
+def _patch_baostock_eof_guard():
+    """修复 baostock SocketUtil.send_msg 在服务端半关闭返回 b'' 时死循环的问题。"""
+    global _bs_eof_patched
+    if _bs_eof_patched:
+        return
+    try:
+        import zlib
+        import baostock.common.contants as cons
+        import baostock.common.context as context
+        import baostock.util.socketutil as sockutil
+    except Exception:
+        return
+
+    if getattr(sockutil.send_msg, "__name__", "") == "_safe_send_msg":
+        _bs_eof_patched = True
+        return
+
+    def _safe_send_msg(msg):
+        if hasattr(context, "default_socket"):
+            default_socket = getattr(context, "default_socket")
+            if default_socket is not None:
+                try:
+                    msg_wire = msg + "\n"
+                    default_socket.sendall(bytes(msg_wire, encoding="utf-8"))
+                    receive = b""
+                    while True:
+                        recv = default_socket.recv(8192)
+                        if not recv:
+                            raise ConnectionResetError("Baostock connection closed by peer (EOF)")
+                        receive += recv
+                        if receive[-13:] == b"<![CDATA[]]>\n":
+                            break
+                    head_bytes = receive[0:cons.MESSAGE_HEADER_LENGTH]
+                    head_str = bytes.decode(head_bytes)
+                    head_arr = head_str.split(cons.MESSAGE_SPLIT)
+                    if head_arr[1] in cons.COMPRESSED_MESSAGE_TYPE_TUPLE:
+                        head_inner_length = int(head_arr[2])
+                        body_str = bytes.decode(
+                            zlib.decompress(
+                                receive[
+                                    cons.MESSAGE_HEADER_LENGTH:cons.MESSAGE_HEADER_LENGTH + head_inner_length
+                                ]
+                            )
+                        )
+                        return head_str + body_str
+                    return bytes.decode(receive)
+                except Exception as ex:
+                    logger.debug(f"Baostock socket 通信异常: {ex}")
+                    return None
+            return None
+        return None
+
+    sockutil.send_msg = _safe_send_msg
+    _bs_eof_patched = True
+
+
+def _apply_bs_socket_timeout(timeout: float | None):
+    """若 baostock 全局连接存在，为其显式设置读写超时，防止复用无超时连接。"""
+    if timeout is None or timeout <= 0:
+        return
+    try:
+        import baostock.common.context as context
+        sock = getattr(context, "default_socket", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(float(timeout))
+    except Exception:
+        pass
 
 
 def reset_bs_session():
@@ -796,6 +923,7 @@ def _ensure_bs_login():
     """确保 Baostock 已登录（线程安全复用连接，避免反复 login/logout 互踢）"""
     global _bs_logged_in                               # 声明使用全局状态
     with _BS_LOCK:
+        _patch_baostock_eof_guard()
         if not _bs_logged_in:                              # 未登录时才执行登录
             import baostock as bs                          # 延迟导入
             lg = bs.login()                                # 登录 Baostock
@@ -815,7 +943,9 @@ def baostock_session(timeout: float = 25.0):
         if timeout is not None and timeout > 0:
             socket.setdefaulttimeout(float(timeout))
         try:
+            _apply_bs_socket_timeout(timeout)
             _ensure_bs_login()
+            _apply_bs_socket_timeout(timeout)
             yield
         except Exception:
             try:
@@ -1012,7 +1142,7 @@ def _fetch_index_components_akshare(index_code: str) -> list:
         idx_code = code_map.get(index_code, "000300")  # 默认沪深300
 
         # ---------- 调用 AKShare ----------
-        df = ak.index_stock_cons_csindex(symbol=idx_code)
+        df = call_akshare(ak.index_stock_cons_csindex, symbol=idx_code)
         if df is not None and not df.empty:
             # AKShare 返回的列不固定，需要自动识别哪一列是6位股票代码
             code_col = None
@@ -1041,8 +1171,6 @@ def _fetch_index_components_baostock(index_code: str) -> list:
     """Baostock获取指数成分股（复用已缓存的登录连接）"""
     try:
         import baostock as bs
-        _ensure_bs_login()                                   # 复用已缓存的登录
-
         # ---------- 代码映射 ----------
         code_map = {
             "399300.SZ": "sh.000300",   # 沪深300
@@ -1056,15 +1184,16 @@ def _fetch_index_components_baostock(index_code: str) -> list:
         from datetime import datetime
         today = datetime.now().strftime("%Y-%m-%d")
 
-        # 根据指数代码选择对应的查询接口
-        rs = bs.query_hs300_stocks(date=today)                # 沪深300
-        if "500" in bs_code:
-            rs = bs.query_zz500_stocks(date=today)            # 中证500
+        with baostock_session(timeout=25.0):
+            # 根据指数代码选择对应的查询接口
+            rs = bs.query_hs300_stocks(date=today)                # 沪深300
+            if "500" in bs_code:
+                rs = bs.query_zz500_stocks(date=today)            # 中证500
 
-        # 游标遍历查询结果
-        rows = []
-        while rs.error_code == "0" and rs.next():
-            rows.append(rs.get_row_data())
+            # 游标遍历查询结果
+            rows = []
+            while rs.error_code == "0" and rs.next():
+                rows.append(rs.get_row_data())
 
         if rows:
             df = pd.DataFrame(rows, columns=rs.fields)
@@ -1292,7 +1421,7 @@ def fetch_index_daily(index_code: str, start_date: str = "",
                 logger.debug(f"指数 {index_code} 第{attempt}次重试，等待{wait:.1f}s")
                 time.sleep(wait)
 
-            df = ak.stock_zh_index_daily(symbol=ak_code)
+            df = call_akshare(ak.stock_zh_index_daily, symbol=ak_code)
             if df is None or df.empty:
                 if attempt < MAX_INDEX_RETRIES:
                     continue

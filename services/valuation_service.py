@@ -181,7 +181,8 @@ def fetch_and_cache_valuations(ts_codes: list[str]) -> dict:
     if missing_codes:
         try:
             import akshare as ak
-            df_spot = ak.stock_zh_a_spot_em()
+            from data.fetcher import call_akshare
+            df_spot = call_akshare(ak.stock_zh_a_spot_em)
             if df_spot is not None and not df_spot.empty and "代码" in df_spot.columns:
                 sym_to_code = {c.split(".")[0]: c for c in missing_codes}
                 df_spot["代码"] = df_spot["代码"].astype(str).str.zfill(6)

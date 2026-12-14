@@ -271,3 +271,94 @@ def test_docker_artifacts_validity():
     assert "install.sh" in readme_text
     assert "docker run" in readme_text
 
+
+def test_akshare_timeout_guard_injects_timeout(monkeypatch):
+    """验证 call_akshare 对支持/不支持 timeout 参数的接口均能注入请求超时且兼容无参桩函数"""
+    import requests
+    import data.fetcher as fetcher
+
+    seen_session_timeouts = []
+
+    def _fake_request(self, method, url, *args, **kwargs):
+        seen_session_timeouts.append(kwargs.get("timeout"))
+        return "ok"
+
+    monkeypatch.setattr(requests.Session, "request", _fake_request)
+    monkeypatch.setattr(fetcher, "_REQUESTS_PATCHED", False)
+
+    def _with_timeout(symbol, timeout=None):
+        requests.Session().request("GET", f"https://example.com/{symbol}", timeout=timeout)
+        return timeout
+
+    def _without_timeout(symbol):
+        requests.Session().request("GET", f"https://example.com/{symbol}")
+        return "no-arg"
+
+    assert fetcher.call_akshare(_with_timeout, "600036", timeout=12.0) == 12.0
+    assert fetcher.call_akshare(_without_timeout, "510300", timeout=9.0) == "no-arg"
+    assert fetcher.call_akshare(lambda: "zero-arg", timeout=9.0) == "zero-arg"
+    assert seen_session_timeouts == [12.0, 9.0]
+
+
+def test_baostock_eof_guard_and_socket_timeout(monkeypatch):
+    """验证 baostock_session 强制给现有连接加超时且 EOF 时不会死循环"""
+    import data.fetcher as fetcher
+    import baostock as bs
+    import baostock.common.context as bs_ctx
+    import baostock.util.socketutil as sockutil
+
+    class _DummySock:
+        def __init__(self):
+            self.timeout_val = None
+
+        def settimeout(self, t):
+            self.timeout_val = t
+
+        def sendall(self, data):
+            pass
+
+        def recv(self, n):
+            return b""  # 模拟对端半关闭立即返回 EOF
+
+    dummy = _DummySock()
+    monkeypatch.setattr(bs_ctx, "default_socket", dummy, raising=False)
+    monkeypatch.setattr(fetcher, "_bs_eof_patched", False)
+    monkeypatch.setattr(fetcher, "_bs_logged_in", True)
+    monkeypatch.setattr(bs, "logout", lambda: None)
+
+    with fetcher.baostock_session(timeout=17.5):
+        assert dummy.timeout_val == 17.5
+        # 若未打 EOF 防护补丁，此处 recv 返回 b"" 会无限死循环
+        assert sockutil.send_msg("ping") is None
+
+
+def test_scheduler_watchdog_stalled_detection(tmp_path, monkeypatch):
+    """验证调度任务卡死计时、stalled 心跳判不健康以及异常退出后计时清零"""
+    import scheduler
+    import scheduler.service as svc
+
+    monkeypatch.setattr(svc, "DB_PATH", tmp_path / "storage" / "quant.db")
+    svc.write_heartbeat("stalled")
+    assert svc.check_health(max_age_seconds=180) is False
+    assert svc.is_job_stalled(1801.0, 1800) is True
+    assert svc.is_job_stalled(120.0, 1800) is False
+
+    import scripts.init_data as init_data
+    import data.storage as storage
+
+    monkeypatch.setattr(init_data, "run_update", lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(storage, "update_lock", lambda **kw: _NullCtx())
+
+    assert scheduler.get_active_job_elapsed() == 0.0
+    scheduler.update_data_job()
+    assert scheduler.get_active_job_elapsed() == 0.0
+
+
+class _NullCtx:
+    def __enter__(self):
+        return True
+
+    def __exit__(self, *args):
+        return False
+
+

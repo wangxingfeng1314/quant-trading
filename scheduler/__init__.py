@@ -11,6 +11,7 @@
 import logging
 import logging.handlers
 import sys
+import time
 from pathlib import Path
 from datetime import datetime
 
@@ -31,6 +32,15 @@ logger = logging.getLogger(__name__)
 # 全局调度器（单例）
 _scheduler: BackgroundScheduler | None = None
 _LOG_HANDLER: logging.handlers.RotatingFileHandler | None = None
+_active_job_started_at: float | None = None
+
+
+def get_active_job_elapsed() -> float:
+    """返回当前正在运行的定时任务已持续秒数；未运行返回 0.0。"""
+    started = _active_job_started_at
+    if started is None:
+        return 0.0
+    return max(0.0, time.monotonic() - started)
 
 
 def scan_and_notify(force: bool = False):
@@ -180,6 +190,8 @@ def update_data_job():
       2. 增量更新数据（日线 + 指数）
       3. 扫描自选股信号 + 推送通知（复用 scan_and_notify）
     """
+    global _active_job_started_at
+    _active_job_started_at = time.monotonic()
     logger.info("=" * 50)
     logger.info("定时任务触发：开始增量更新数据...")
     logger.info(f"执行时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -212,6 +224,8 @@ def update_data_job():
 
     except Exception as e:
         logger.error(f"定时任务失败: {e}", exc_info=True)
+    finally:
+        _active_job_started_at = None
     logger.info("=" * 50)
 
 

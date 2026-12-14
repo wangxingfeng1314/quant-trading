@@ -46,6 +46,24 @@ logging.basicConfig(
 logger = logging.getLogger("scheduler_service")
 
 _HEARTBEAT_INTERVAL_SECONDS = 60
+_DEFAULT_MAX_JOB_SECONDS = 1800
+
+
+def get_max_job_seconds() -> int:
+    """单次定时任务允许的最大持续秒数（超时判定卡死，触发容器自愈重启）。"""
+    raw = os.getenv("SCHEDULER_MAX_JOB_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(60, int(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_MAX_JOB_SECONDS
+
+
+def is_job_stalled(elapsed_seconds: float, max_job_seconds: int | None = None) -> bool:
+    """判断定时任务是否已超时卡死。"""
+    limit = _DEFAULT_MAX_JOB_SECONDS if max_job_seconds is None else max_job_seconds
+    return elapsed_seconds > float(limit)
 
 
 def get_heartbeat_path() -> Path:
@@ -116,7 +134,7 @@ def main(argv=None):
         sys.exit(0 if check_health() else 1)
 
     from data.storage import init_db
-    from scheduler import get_status, start, stop
+    from scheduler import get_active_job_elapsed, get_status, start, stop
 
     init_db()
 
@@ -166,9 +184,22 @@ def main(argv=None):
     last_hb = time.monotonic()
 
     # 保持主进程运行并周期性刷新心跳
+    max_job_seconds = get_max_job_seconds()
     try:
         while not shutdown_flag:
             time.sleep(10)
+            elapsed = get_active_job_elapsed()
+            if not shutdown_flag and is_job_stalled(elapsed, max_job_seconds):
+                logger.error(
+                    f"定时任务疑似卡死（已连续运行 {elapsed:.0f}s > {max_job_seconds}s），"
+                    "标记心跳 stalled 并主动退出以触发容器自动重启恢复..."
+                )
+                try:
+                    write_heartbeat("stalled", next_run_time=next_run)
+                except Exception:
+                    pass
+                logging.shutdown()
+                os._exit(2)
             if not shutdown_flag and (time.monotonic() - last_hb) >= _HEARTBEAT_INTERVAL_SECONDS:
                 cur_status = get_status()
                 cur_hb_status = (
