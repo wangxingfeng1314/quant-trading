@@ -883,10 +883,24 @@ def _prepare_daily_rows(df: pd.DataFrame):
     """
     df = df.copy()
 
-    # 价格精度标准化: 统一 rounding 到2位小数
+    # 价格精度标准化: 场内 ETF 保留 3 位小数，个股保留 2 位小数
+    from engine.commission import is_etf_code
+
+    etf_mask = (
+        df["ts_code"].astype(str).str.strip().str.upper().map(is_etf_code)
+        if "ts_code" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+    has_etf = bool(etf_mask.any())
     for col in ["open", "high", "low", "close"]:
         if col in df.columns:
-            df[col] = df[col].astype(float).round(2)
+            vals = df[col].astype(float)
+            if has_etf:
+                rounded = vals.round(2)
+                rounded.loc[etf_mask] = vals.loc[etf_mask].round(3)
+                df[col] = rounded
+            else:
+                df[col] = vals.round(2)
 
     # pct_chg rounding 到2位小数
     if "pct_chg" in df.columns:

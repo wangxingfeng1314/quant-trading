@@ -722,8 +722,10 @@ def _fetch_daily_tushare(ts_code: str, start_date: str,
             # 公式：前复权 = 未复权 × (当日复权因子 / 最新复权因子)
             latest_adj = df["adj_factor"].iloc[-1] if not df.empty else 1.0  # 取最新复权因子
             if latest_adj > 0:
+                from engine.commission import price_decimals
+                px_dec = price_decimals(ts_code)
                 for col in ["open", "high", "low", "close"]:
-                    df[col] = (df[col] * df["adj_factor"] / latest_adj).round(2)  # 计算前复权并保留2位小数
+                    df[col] = (df[col] * df["adj_factor"] / latest_adj).round(px_dec)  # 计算前复权并保留标的精度
                 df["adj_factor"] = 1.0                    # 已前复权，复权因子置1
 
             logger.info(f"{ts_code} Tushare ✓ ({len(df)}条)")

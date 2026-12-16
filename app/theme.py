@@ -90,15 +90,19 @@ MAIN_EXTRA = """
         padding-top: 0 !important;
     }
 
-    /* 彻底隐藏所有 0 高度组件容器、空 markdown 容器与无感 iframe，消除任何空白 div */
+    /* 彻底隐藏所有 0/1px 隐形脚本容器、空 markdown 容器与无感 iframe，消除任何空白 div */
     div[data-testid="stCustomComponentV1"]:has(iframe[height="0"]),
     div[data-testid="stCustomComponentV1"]:has(iframe[style*="height: 0"]),
     div[data-testid="stCustomComponentV1"]:has(iframe[style*="height:0"]),
+    div[data-testid="stIFrame"]:has(iframe[height="1"]),
     .element-container:has(iframe[height="0"]),
+    .element-container:has(iframe[height="1"]),
     .element-container:has([data-testid="stCustomComponentV1"]),
+    .element-container:has([data-testid="stIFrame"]:has(iframe[height="1"])),
     div[data-testid="stMarkdownContainer"]:empty,
     .element-container:has(div[data-testid="stMarkdownContainer"]:empty),
     iframe[height="0"],
+    iframe[width="1"][height="1"],
     iframe[title="streamlit_components.v1.components.html"] {
         display: none !important;
         height: 0 !important;
@@ -481,7 +485,12 @@ def inject_page_transition_js():
     })();
     </script>
     """
-    components.html(js_code, height=0)
+    if hasattr(st, "iframe"):
+        # 使用显式像素宽高 (width=1, height=1) 而非 height="content"，避免 Streamlit 1.58
+        # 前端对无 body 节点测量尺寸触发 MutationObserver TypeError，同时消除 components.html 弃用告警
+        st.iframe(f"<!DOCTYPE html><html><body>{js_code}</body></html>", width=1, height=1)
+    else:
+        components.html(js_code, height=0)
 
 
 def card_html(title: str, content_html: str, accent: str = "#ef5350") -> str:

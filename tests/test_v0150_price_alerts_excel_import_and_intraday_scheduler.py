@@ -590,3 +590,17 @@ def test_run_update_retries_when_today_fallback_returns_yesterday(monkeypatch, t
     row_today = df_cmb[df_cmb["trade_date"] == today_ymd].iloc[0]
     assert float(row_today["close"]) == 42.11
     assert calls["600036.SH"] == 3
+
+
+def test_save_daily_preserves_3_decimals_for_etf_and_2_for_stock(monkeypatch, tmp_path):
+    """验证 daily_price 落库时 ETF 保留 3 位小数（如 3.958），个股保持 2 位小数。"""
+    storage = _use_temp_db(monkeypatch, tmp_path, filename="etf_3dec.db")
+    storage.save_daily(pd.DataFrame([
+        {"ts_code": "510310.SH", "trade_date": "20261216", "open": 3.942, "high": 3.976, "low": 3.925, "close": 3.958, "volume": 2.6e8, "amount": 1.0e9, "pct_chg": 0.18},
+        {"ts_code": "000708.SZ", "trade_date": "20261216", "open": 12.564, "high": 12.681, "low": 12.552, "close": 12.614, "volume": 1.4e7, "amount": 1.8e8, "pct_chg": 0.08},
+    ]))
+    df_etf = storage.get_daily("510310.SH")
+    df_stk = storage.get_daily("000708.SZ")
+    assert float(df_etf.iloc[0]["close"]) == 3.958
+    assert float(df_etf.iloc[0]["open"]) == 3.942
+    assert float(df_stk.iloc[0]["close"]) == 12.61

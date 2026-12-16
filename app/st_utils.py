@@ -1,13 +1,13 @@
 """Streamlit 中文组件工具 - 替换内置组件的英文文本"""
 import calendar
-import mimetypes
 import os
-import socket
 import subprocess
 import time
 from datetime import date, datetime
 import streamlit as st
 import pandas as pd
+
+from app.runtime_utils import get_dual_stack_server_address, register_static_mimetypes  # noqa: F401
 
 
 def _is_windows() -> bool:
@@ -87,36 +87,6 @@ def get_scheduler_status_caption() -> str:
     if not SCHEDULER_ENABLED:
         return "⏰ 定时任务: 已禁用"
     return f"⏰ 定时任务: 调度服务未运行 (计划 {schedule_str})"
-
-
-def register_static_mimetypes():
-    """注册 Windows 下可能缺失的静态资源 MIME 类型，避免字体/JS 被当成 text/plain"""
-    for mime_type, ext in (
-        ("font/woff2", ".woff2"),
-        ("font/woff", ".woff"),
-        ("application/javascript", ".js"),
-        ("application/javascript", ".mjs"),
-        ("text/css", ".css"),
-    ):
-        mimetypes.add_type(mime_type, ext, strict=True)
-
-
-def get_dual_stack_server_address() -> str:
-    """探测系统是否支持 IPv6+IPv4 双栈监听（'::'），解决 Windows 下 localhost 走 ::1 超时问题"""
-    sock = None
-    try:
-        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        sock.bind(("::", 0))
-        return "::"
-    except OSError:
-        return "0.0.0.0"
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
 
 
 def chinese_date_input(label: str, default_start: date = None,

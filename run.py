@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 
-from app.st_utils import get_dual_stack_server_address, register_static_mimetypes
+from app.runtime_utils import get_dual_stack_server_address, register_static_mimetypes
 
 if __name__ == "__main__":
     register_static_mimetypes()
