@@ -22,6 +22,27 @@ from engine.commission import format_price
 
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_alert_zone_highlights():
+    """读取启用中的击球区规则并匹配实时/兜底盘口，供首页顶部状态条高亮展示（60s缓存）。"""
+    from data.storage import get_price_alerts
+    from data.fetcher import fetch_realtime_quotes
+    from services.alert_service import build_alert_status_rows, _load_fallback_quotes
+
+    adf = get_price_alerts(enabled_only=True)
+    if adf.empty:
+        return [], []
+    codes = list(dict.fromkeys(adf["ts_code"].astype(str).str.upper().tolist()))
+    qmap = fetch_realtime_quotes(codes)
+    miss = [c for c in codes if c not in qmap]
+    if miss:
+        qmap.update(_load_fallback_quotes(miss))
+    srows = build_alert_status_rows(adf, qmap)
+    hits = [r for r in srows if "已进入" in str(r.get("状态", "")) or "盘中触及" in str(r.get("状态", ""))]
+    nears = [r for r in srows if "逼近" in str(r.get("状态", ""))]
+    return hits, nears
+
+
 def show():
     st.title("📊 A股量化交易系统")
 
@@ -107,14 +128,29 @@ def show():
     except Exception:
         pass
 
-    col1, col2 = st.columns([2, 1])
+    # 击球区价位提醒联动状态条（仅当存在已进入或 <=3% 逼近目标价的规则时高亮提示）
+    try:
+        zone_hits, zone_nears = _cached_alert_zone_highlights()
+        if zone_hits or zone_nears:
+            parts = []
+            if zone_hits:
+                hit_txt = "、".join(f"**{r['名称']}**({r['最新价']} / {r['状态']})" for r in zone_hits[:5])
+                parts.append(f"🎯 **已进入击球区 ({len(zone_hits)}只)**：{hit_txt}")
+            if zone_nears:
+                near_txt = "、".join(f"**{r['名称']}**({r['距最近档']})" for r in zone_nears[:4])
+                parts.append(f"⚡ **逼近击球区 ({len(zone_nears)}只)**：{near_txt}")
+            st.info(" ｜ ".join(parts) + "（可在「💼 持仓管理 → 🎯 击球区提醒」查看完整列表）")
+    except Exception:
+        pass
 
-    with col1:
-        _show_market_overview()
-    with col2:
-        # 复盘报告按钮容器
-        with st.popover("📋 每日复盘报告 (查看/导出)", width="stretch"):
+    hd1, hd2 = st.columns([3.0, 1.15], vertical_alignment="center")
+    with hd1:
+        st.subheader("📈 大盘概况")
+    with hd2:
+        with st.popover("📋 每日复盘报告", width="stretch"):
             _render_daily_report()
+
+    _show_market_overview(show_header=False)
 
     st.markdown("---")
 
@@ -132,9 +168,10 @@ def show():
 
 
 
-def _show_market_overview():
+def _show_market_overview(show_header: bool = True):
     """大盘概况卡片"""
-    st.subheader("📈 大盘概况")
+    if show_header:
+        st.subheader("📈 大盘概况")
 
     # 从数据库获取主要指数数据（上证指数、沪深300、深证成指、创业板指）
     index_codes = {
@@ -171,10 +208,11 @@ def _show_market_overview():
         for i, c in enumerate(cards):
             with cols[i]:
                 st.metric(
-                    label=f"{c['name']} ({c['code']})",
-                    value=f"¥{c['price']:.2f}",
-                    delta=f"{c['chg']:.2f} ({c['chg_pct']:.2f}%)",
+                    label=f"{c['name']}",
+                    value=f"{c['price']:.2f}",
+                    delta=f"{c['chg']:+.2f} ({c['chg_pct']:+.2f}%)",
                     delta_color="inverse",
+                    help=f"{c['name']} ({c['code']})",
                 )
         try:
             from services.signal_service import get_dual_market_regime
@@ -384,7 +422,7 @@ def _show_system_status():
             db_display = DB_PATH.relative_to(PROJECT_ROOT).as_posix()
         except ValueError:
             db_display = str(DB_PATH)
-        st.markdown(f"🏷️ 版本: v0.14.0 | 🗄️ `{db_display}`")
+        st.markdown(f"🏷️ 版本: v0.15.0 | 🗄️ `{db_display}`")
     with col_c:
         import json
         report = {

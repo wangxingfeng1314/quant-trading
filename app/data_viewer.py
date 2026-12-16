@@ -66,7 +66,7 @@ def create_candlestick_chart(df: pd.DataFrame, ts_code: str, name: str,
     # 确定子图数量
     rows = 1
     row_heights = [0.62]
-    subplot_titles = [title_text]
+    subplot_titles = [""]
 
     if show_volume:
         rows += 1
@@ -201,15 +201,29 @@ def create_candlestick_chart(df: pd.DataFrame, ts_code: str, name: str,
 
     # ---------- 布局: 同花顺深色风格 ----------
     fig.update_layout(
-        height=height or (600 + (rows - 1) * 120),
+        title=dict(
+            text=title_text,
+            x=0.01,
+            y=0.985,
+            xanchor="left",
+            yanchor="top",
+            font=dict(size=15, color="#e8edf7"),
+        ),
+        height=height or (620 + (rows - 1) * 120),
         xaxis_rangeslider_visible=False,
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(13,21,38,0.6)",
         hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02,
-                    xanchor="right", x=1, font=dict(size=11)),
-        margin=dict(l=50, r=20, t=50, b=20),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0,
+            font=dict(size=11),
+        ),
+        margin=dict(l=50, r=20, t=88, b=20),
     )
 
     # 十字光标（同花顺风格：悬停显示十字线 + 统一数据条）
@@ -271,7 +285,7 @@ def show():
 
     # 上方筛选区
     with st.expander("🔍 筛选条件", expanded=True):
-        col_search, col_date, col_ind = st.columns([2, 3, 2])
+        col_search, col_date, col_ind = st.columns([2.2, 3.1, 1.7], gap="medium")
 
         with col_search:
             st.markdown("**标的搜索**")
@@ -314,7 +328,7 @@ def show():
         with col_ind:
             st.markdown("**📊 指标叠加**")
             show_volume = st.checkbox("成交量", value=True)
-            show_ma = st.checkbox("均线 (MA5/10/20/60)", value=True)
+            show_ma = st.checkbox("均线 (MA5~60)", value=True)
             show_macd = st.checkbox("MACD", value=False)
             show_boll = st.checkbox("布林带", value=False)
 

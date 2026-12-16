@@ -119,6 +119,9 @@ def check_health(max_age_seconds: int = 180) -> bool:
 
 def _extract_next_run_time(status_info: dict) -> str | None:
     jobs = status_info.get("jobs") or []
+    for j in jobs:
+        if j.get("id") == "daily_data_update":
+            return j.get("next_run_time")
     return jobs[0].get("next_run_time") if jobs else None
 
 

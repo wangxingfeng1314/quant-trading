@@ -26,20 +26,36 @@ from services.validators import normalize_stock_code
 from services.strategy_recommender import evaluate_stock_strategy, batch_update_watchlist_recommendations
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_alert_display_quotes(codes_tuple: tuple) -> dict:
+    """缓存持仓页击球区展示用盘口快照 30 秒，避免同页其他 Tab 交互重复发 HTTP 请求。"""
+    from data.fetcher import fetch_realtime_quotes
+    from services.alert_service import _load_fallback_quotes
+
+    codes = list(codes_tuple)
+    quotes = fetch_realtime_quotes(codes)
+    missing = [c for c in codes if c not in quotes]
+    if missing:
+        quotes.update(_load_fallback_quotes(missing))
+    return quotes
+
+
 def show():
     st.title("💼 持仓管理")
 
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "自选股", "模拟持仓", "信号自动跟单", "🧱 核心-卫星与估值配置"
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "⭐ 自选股", "🎯 击球区提醒", "📈 模拟持仓", "📡 信号跟单", "🧱 核心-卫星估值"
     ])
 
     with tab1:
         _show_watchlist()
     with tab2:
-        _show_portfolio()
+        _show_price_alerts()
     with tab3:
-        _show_auto_trade()
+        _show_portfolio()
     with tab4:
+        _show_auto_trade()
+    with tab5:
         _show_allocation_and_valuation()
 
 
@@ -50,11 +66,10 @@ def _show_watchlist():
     stock_df = cached_instrument_list()  # 股票 + ETF 合并列表（已缓存）
 
     # 添加自选股
-    col1, col2 = st.columns([3, 1])
+    col1, col2 = st.columns([3, 1], vertical_alignment="bottom")
     with col1:
         search = st.text_input("搜索股票/ETF", placeholder="输入代码或名称搜索", key="wl_search")
     with col2:
-        st.markdown("")  # 占位对齐
         note = st.text_input("备注", placeholder="如: 看好新能源", key="wl_note")
 
     if search and stock_df is not None and not stock_df.empty:
@@ -129,9 +144,13 @@ def _show_watchlist():
                         # 数据就绪后，自动扫描一次信号
                         if data_ready:
                             with st.spinner(f"🔍 正在扫描 {selected} 的信号..."):
+                                single_strats = [
+                                    k for k, cls in STRATEGY_REGISTRY.items()
+                                    if not getattr(cls, "is_cross_sectional", False)
+                                ]
                                 signals = scan_signals(
                                     universe=[ts_code],
-                                    strategy_names=list(STRATEGY_REGISTRY.keys()),
+                                    strategy_names=single_strats or list(STRATEGY_REGISTRY.keys()),
                                     end_date=end,
                                     save=True,
                                 )
@@ -141,6 +160,7 @@ def _show_watchlist():
                                     st.toast(f"📡 {selected} 暂无信号", icon="✅")
 
                     add_to_watchlist(ts_code, st.session_state.wl_note, recommended_strategy=rec_tag)
+                    st.cache_data.clear()
                     st.success(f"已添加 {selected}，匹配策略：{rec_tag}")
                     st.rerun()
         else:
@@ -158,13 +178,12 @@ def _show_watchlist():
     from data.storage import get_watchlist_groups, update_watchlist_group
     from strategies.momentum_rotation import ROTATION_ETF_PRESETS
     groups = get_watchlist_groups()
-    col_f1, col_f2, col_f3 = st.columns([2.2, 1.1, 1.3])
+    col_f1, col_f2, col_f3 = st.columns([2.0, 1.15, 1.25], vertical_alignment="bottom")
     with col_f1:
         group_filter = st.selectbox("按分组筛选", ["全部", *groups], key="wl_group_filter")
         if group_filter != "全部":
             watchlist = watchlist[watchlist["group_name"] == group_filter]
     with col_f2:
-        st.markdown("")
         if st.button("🎯 重新评估策略", key="btn_refresh_rec", help="重新对当前自选股进行全策略样本外回测与熔断校准", width="stretch"):
             with st.spinner("正在智能评估自选股最佳策略..."):
                 updated_count = batch_update_watchlist_recommendations(force=True)
@@ -172,7 +191,6 @@ def _show_watchlist():
                 st.toast(f"✅ 已成功更新 {updated_count} 只自选股的推荐策略", icon="🎯")
                 st.rerun()
     with col_f3:
-        st.markdown("")
         if st.button("🌐 导入ETF轮动池", key="btn_import_etf_pool", help="一键添加7只低相关多资产ETF（宽基/红利/黄金/纳指/国债）至「ETF轮动池」分组并拉取历史日线", width="stretch"):
             end = datetime.now().strftime("%Y%m%d")
             added_cnt = 0
@@ -185,7 +203,11 @@ def _show_watchlist():
                             df_etf = clean_daily(df_etf)
                             if not df_etf.empty:
                                 df_etf = align_volume_unit(etf_code, df_etf)
-                                save_daily(df_etf)
+                                if check_split_dividend_anomaly(etf_code, df_etf):
+                                    from services.data_service import resync_full_history
+                                    resync_full_history(etf_code, end)
+                                else:
+                                    save_daily(df_etf)
                     add_to_watchlist(
                         etf_code,
                         note=f"多资产轮动:{etf_name}",
@@ -279,10 +301,10 @@ def _show_watchlist():
                         remove_from_watchlist(code)
                     if clean_cache_on_rm:
                         clean_res = clean_non_watchlist_data(remove_codes)
-                        st.cache_data.clear()
                         toast_msg = f"✅ 已成功移除 {len(remove_codes)} 只自选股，并彻底清除了 {len(clean_res['deleted_codes'])} 只标的的本地历史行情"
                     else:
                         toast_msg = f"✅ 已成功移除 {len(remove_codes)} 只自选股"
+                    st.cache_data.clear()
                     st.toast(toast_msg, icon="🗑️")
                     st.rerun()
 
@@ -317,30 +339,9 @@ def _show_watchlist():
                     target_name = group_name.strip()
                     for code in group_codes:
                         update_watchlist_group(code, target_name)
+                    st.cache_data.clear()
                     st.toast(f"✅ 已将选中的 {len(group_codes)} 只标的分组设置为: 「{target_name or '默认'}」", icon="💾")
                     st.rerun()
-
-
-    # 自选股K线快览
-    st.subheader("K线快览")
-    if not watchlist.empty:
-        selected_code = st.selectbox(
-            "查看K线",
-            watchlist["ts_code"].tolist(),
-            format_func=format_stock,
-        )
-        if selected_code:
-            stock_display_name = name_map.get(selected_code, selected_code)
-            df = get_daily(selected_code, limit=250)
-            if not df.empty:
-                df = apply_indicators(df, ["ma", "vol_ma"])
-                fig = create_candlestick_chart(
-                    df, selected_code, stock_display_name,
-                    show_volume=True, show_macd=False, show_boll=False,
-                    height=400,
-                )
-                st.plotly_chart(fig, width='stretch')
-
 
 
 def diagnose_position_action(ts_code: str, buy_price: float, buy_date: str = "", strategy_hint: str = "") -> dict:
@@ -368,15 +369,13 @@ def _show_portfolio():
     # 添加持仓
     with st.form("add_position", clear_on_submit=True):
         st.markdown("**添加持仓**")
-        col1, col2, col3, col4, col5 = st.columns([1.1, 1.0, 1.0, 1.1, 1.2])
+        col1, col2, col3, col5 = st.columns([1.2, 1.0, 1.0, 1.4])
         with col1:
             code_input = st.text_input("股票代码", placeholder="000001.SZ")
         with col2:
             buy_price = st.number_input("买入价", min_value=0.001, step=0.001, format="%.3f")
         with col3:
             shares = st.number_input("数量(股)", min_value=100, step=100)
-        with col4:
-            buy_date = chinese_date_picker("买入日期", key="buy_date")
         with col5:
             strat_choices = [""] + list(STRATEGY_REGISTRY.keys())
             sel_strat = st.selectbox(
@@ -386,7 +385,13 @@ def _show_portfolio():
                 key="add_pos_strategy",
             )
 
-        if st.form_submit_button("添加（同股自动合并均价并记入账本）"):
+        d_col, b_col = st.columns([1.9, 2.1], vertical_alignment="bottom")
+        with d_col:
+            buy_date = chinese_date_picker("买入日期", key="buy_date")
+        with b_col:
+            submitted = st.form_submit_button("添加（同股自动合并均价并记入账本）", width="stretch")
+
+        if submitted:
             if code_input and buy_price > 0 and shares > 0:
                 code_str = normalize_stock_code(code_input)
                 upsert_position_buy(code_str, buy_price, shares, buy_date, note="手动买入", strategy=sel_strat)
@@ -539,13 +544,12 @@ def _show_auto_trade():
     st.subheader("📡 信号自动跟单")
     st.caption("根据信号中心的最新买入/卖出信号，自动生成模拟交易建议")
 
-    col1, col2, col3 = st.columns([2, 2, 1])
+    col1, col2, col3 = st.columns([2, 2, 1.1], vertical_alignment="bottom")
     with col1:
         auto_days = st.selectbox("取最近N天的信号", [1, 3, 5, 7], index=0)
     with col2:
         min_score = st.slider("最低信号评分", 0.0, 1.0, 0.6, 0.05)
     with col3:
-        st.markdown("")  # 对齐
         refresh_clicked = st.button("🔄 刷新信号", type="secondary", width="stretch")
 
     # 获取最近的信号（通过 start_date 在数据库层面精准过滤）
@@ -773,13 +777,12 @@ def _show_allocation_and_valuation():
     )
     from data.storage import get_valuation_map
 
-    col_c1, col_c2, col_c3 = st.columns([1.4, 1.4, 1.2])
+    col_c1, col_c2, col_c3 = st.columns([1.3, 1.3, 1.4], vertical_alignment="bottom")
     with col_c1:
         total_cap = st.number_input("总规划资金 (元)", value=100000, min_value=10000, step=10000, key="alloc_cap")
     with col_c2:
         core_pct = st.slider("核心底仓占比 (%)", min_value=30, max_value=90, value=70, step=5, key="alloc_core_pct")
     with col_c3:
-        st.markdown("")
         if st.button("🔄 刷新估值数据 (PE/PB/股息率)", key="btn_refresh_val", width="stretch"):
             with st.spinner("正在拉取并缓存自选股最新估值数据..."):
                 fetch_and_cache_valuations(watchlist["ts_code"].tolist())
@@ -802,7 +805,7 @@ def _show_allocation_and_valuation():
     m1.metric("🧱 核心底仓预算", f"¥{plan['core_budget']:,.0f}", f"{plan['core_count']} 只")
     m2.metric("⚡ 卫星趋势预算", f"¥{plan['satellite_budget']:,.0f}", f"{plan['satellite_count']} 只")
     m3.metric("⛔ 观望空仓数", f"{plan['skip_count']} 只")
-    m4.metric("💵 整手后预留现金", f"¥{plan['cash_reserve']:,.0f}")
+    m4.metric("💵 预留现金", f"¥{plan['cash_reserve']:,.0f}", help="按100股整手分配后的剩余现金预算")
 
     if plan["rows"]:
         df_plan = pd.DataFrame(plan["rows"])
@@ -832,4 +835,318 @@ def _show_allocation_and_valuation():
                 "更新时间": str(v.get("updated_at") or "")[:10],
             })
         chinese_dataframe(pd.DataFrame(val_rows), height=280)
+
+
+def _show_price_alerts():
+    """三档击球区与自选股/指数价位提醒工作台（含 Excel 导入、5分钟盘中自动巡检与即时测试推送）。"""
+    from core.config import PRICE_ALERT_DEFAULT_COOLDOWN_DAYS, PRICE_ALERT_INTERVAL_MINUTES
+    from data.storage import (
+        delete_investment_note,
+        delete_price_alert,
+        get_investment_notes,
+        get_price_alerts,
+        get_valuation_map,
+        reset_price_alert_cooldown,
+        set_price_alert_enabled,
+        upsert_investment_note,
+        upsert_price_alert,
+    )
+    from services.alert_service import (
+        check_and_notify_price_alerts,
+        import_target_excel,
+        resolve_instrument_code,
+    )
+
+    st.subheader("🎯 击球区与价位提醒")
+    st.caption(
+        f"支持个股 / ETF / 大盘指数「普通 / 深度 / 黄金」三档击球区监测；"
+        f"交易日盘中每 **{PRICE_ALERT_INTERVAL_MINUTES} 分钟**自动巡检并联动 PE 分位与适配策略推送，收盘 15:10 兜底。"
+    )
+
+    # ---------- 1. Excel 一键导入（目标价 + 备货区 + 投资教训） ----------
+    with st.expander("📥 导入目标价 Excel（支持「目标价 / 备货区 / 投资教训」，自动入自选并拉齐历史行情）", expanded=True):
+        up_file = st.file_uploader("选择目标价工作簿 (.xlsx)", type=["xlsx"], key="pa_excel_upload")
+        imp_c1, imp_c2, imp_c3 = st.columns([1.4, 1.4, 1.2])
+        with imp_c1:
+            sync_hist = st.checkbox("自动将相关个股加入自选并拉齐历史行情", value=True, key="pa_sync_hist")
+        with imp_c2:
+            imp_mode = st.selectbox(
+                "触发后策略",
+                ["cooldown", "once"],
+                format_func=lambda x: f"冷却{PRICE_ALERT_DEFAULT_COOLDOWN_DAYS}天后再推 (推荐)" if x == "cooldown" else "仅触发一次后自动暂停",
+                key="pa_imp_mode",
+            )
+        with imp_c3:
+            imp_clicked = st.button(
+                "📥 立即解析并导入",
+                type="primary",
+                disabled=(up_file is None),
+                key="pa_import_btn",
+                width="stretch",
+            )
+        if imp_clicked and up_file is not None:
+            prog_bar = st.progress(0.0, text="正在解析目标价工作簿...")
+
+            def _on_prog(cur_i, tot_i, label):
+                prog_bar.progress(min(1.0, cur_i / max(1, tot_i)), text=f"正在同步 {label} ({cur_i}/{tot_i})...")
+
+            try:
+                res = import_target_excel(
+                    up_file.getvalue(),
+                    sync_history=sync_hist,
+                    refresh_valuation=sync_hist,
+                    trigger_mode=imp_mode,
+                    progress_callback=_on_prog,
+                )
+                prog_bar.empty()
+                from engine.backtester import clear_backtester_cache
+                st.cache_data.clear()
+                clear_backtester_cache()
+                msg = (
+                    f"✅ 已导入 {res['alert_count']} 条击球区提醒（覆盖 {res['target_symbols']} 只标的），"
+                    f"新加入自选 {len(res['added_watchlist'])} 只，同步历史行情 {len(res['synced_stocks'])} 只，"
+                    f"备货区 {res['reserve_saved']} 条、投资教训 {res['lessons_saved']} 条。"
+                )
+                if res["unresolved"]:
+                    msg += f" 未识别标的: {', '.join(res['unresolved'])}"
+                if res["sync_failed"]:
+                    msg += f" 行情暂未拉全: {', '.join(res['sync_failed'])}"
+                st.session_state["pa_last_feedback"] = ("success", msg)
+                st.toast("✅ 目标价导入并同步完成", icon="📥")
+                st.rerun()
+            except Exception as exc:
+                prog_bar.empty()
+                st.error(f"❌ 导入失败: {exc}")
+
+    # ---------- 2. 实时击球区距离看板 & 手动巡检 ----------
+    from notifier.push import get_configured_push_channels, send_notification
+
+    active_channels = get_configured_push_channels()
+    alerts_df = get_price_alerts(enabled_only=False)
+
+    # 跨 st.rerun() 持久显示最近一次手动检测 / 测试推送反馈，避免 rerun 冲掉成功提示
+    last_fb = st.session_state.pop("pa_last_feedback", None)
+    if last_fb:
+        fb_level, fb_msg = last_fb
+        if fb_level == "success":
+            st.success(fb_msg)
+        elif fb_level == "warning":
+            st.warning(fb_msg)
+        else:
+            st.info(fb_msg)
+
+    op1, op2, op3, op4 = st.columns([1.05, 1.25, 1.05, 1.85], vertical_alignment="center")
+    with op1:
+        if st.button("🔄 刷新盘口", key="pa_refresh_quotes", width="stretch"):
+            st.cache_data.clear()
+            st.rerun()
+    with op2:
+        if st.button("📣 立即检测推送", type="secondary", key="pa_trigger_now", width="stretch"):
+            with st.spinner("正在抓取最新盘口并检查击球区规则..."):
+                out = check_and_notify_price_alerts(
+                    use_realtime=True,
+                    allow_daily_fallback=True,
+                    force=True,
+                    source_label="手动即时检测",
+                )
+            if out["triggered_count"] == 0:
+                st.session_state["pa_last_feedback"] = (
+                    "info",
+                    f"ℹ️ 已检测 {out['checked']} 只标的最新盘口，当前暂无跌破/触及击球区的标的。",
+                )
+                st.toast("已检测完成：暂无新命中", icon="ℹ️")
+                st.rerun()
+            elif out["pushed"]:
+                hit_names = "、".join(
+                    f"{g['name']}({g['current_price']:g} {'≥' if g['primary_alert'].get('condition') == '>=' else '≤'} {g['primary_alert']['tier']} {g['primary_alert']['target_price']:g})"
+                    for g in out["groups"]
+                )
+                ch_txt = "、".join(active_channels) if active_channels else "已配置通道"
+                st.session_state["pa_last_feedback"] = (
+                    "success",
+                    f"📣 已成功推送 {out['triggered_count']} 只命中标的至 **{ch_txt}**：{hit_names}",
+                )
+                st.toast(f"已推送 {out['triggered_count']} 只命中标的至 {ch_txt}", icon="📣")
+                st.rerun()
+            else:
+                st.session_state["pa_last_feedback"] = (
+                    "warning",
+                    f"⚠️ 命中 {out['triggered_count']} 只标的，但 `.env` 未配置有效推送通道或网络请求失败（当前通道: {', '.join(active_channels) or '无'}）。",
+                )
+                st.rerun()
+    with op3:
+        if st.button("🔔 发送测试通知", key="pa_test_push", width="stretch"):
+            if not active_channels:
+                st.session_state["pa_last_feedback"] = (
+                    "warning",
+                    "⚠️ `.env` 尚未配置任何推送通道（SERVER_CHAN_KEY / PUSHPLUS_TOKEN / WECOM_WEBHOOK / DINGTALK_WEBHOOK / FEISHU_WEBHOOK）。",
+                )
+            else:
+                ok_test = send_notification(
+                    "🔔 击球区提醒通道连通测试",
+                    f"来自 **A股量化交易系统 v0.15.0** 的测试消息。\n\n- 当前检测时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n- 活跃通道：{'、'.join(active_channels)}",
+                )
+                if ok_test:
+                    st.session_state["pa_last_feedback"] = (
+                        "success",
+                        f"✅ 测试消息已发送至：**{'、'.join(active_channels)}**，请查收手机/飞书客户端。",
+                    )
+                    st.toast("测试通知已发送！", icon="🔔")
+                else:
+                    st.session_state["pa_last_feedback"] = (
+                        "warning",
+                        f"❌ 发送测试通知失败（尝试通道：{'、'.join(active_channels)}），请检查网络或 Token 有效性。",
+                    )
+            st.rerun()
+    with op4:
+        if active_channels:
+            st.caption(f"📡 推送：**{'、'.join(active_channels)}** ({PRICE_ALERT_INTERVAL_MINUTES}分钟/次)")
+        else:
+            st.caption("⚠️ 暂未配置推送通道（仅在下方看板展示状态），可在 `.env` 中填入飞书/Server酱密钥启用推送。")
+
+    if not alerts_df.empty:
+        from services.alert_service import build_alert_status_rows
+
+        codes = tuple(dict.fromkeys(alerts_df["ts_code"].astype(str).str.upper().tolist()))
+        quotes = _cached_alert_display_quotes(codes)
+
+        wl_df = get_watchlist()
+        wl_map = (
+            dict(zip(wl_df["ts_code"].astype(str).str.upper(), wl_df["recommended_strategy"].fillna("")))
+            if (wl_df is not None and not wl_df.empty)
+            else {}
+        )
+        val_map = get_valuation_map(codes)
+        status_rows = build_alert_status_rows(alerts_df, quotes, val_map=val_map, wl_map=wl_map)
+
+        hit_cnt = sum(1 for r in status_rows if "已进入" in str(r["状态"]) or "盘中触及" in str(r["状态"]))
+        near_cnt = sum(1 for r in status_rows if "逼近" in str(r["状态"]))
+        rt_cnt = sum(1 for q in quotes.values() if q.get("is_realtime"))
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("📌 监控标的数", f"{len(status_rows)} 只", f"{len(alerts_df)} 档规则")
+        m2.metric("🎯 已进入击球区", f"{hit_cnt} 只")
+        m3.metric("⚡ 逼近击球(≤3%)", f"{near_cnt} 只")
+        m4.metric("📡 实时盘口就绪", f"{rt_cnt}/{len(codes)}")
+
+        if status_rows:
+            chinese_dataframe(pd.DataFrame(status_rows), height=420)
+    else:
+        st.info("暂无价位提醒规则，可在上方上传目标价 Excel 或在下方手动添加。")
+
+    # ---------- 3. 新增 / 编辑 / 启停单条提醒 ----------
+    with st.expander("⚙️ 手动新增或管理单条价位规则", expanded=alerts_df.empty):
+        inst_df = cached_instrument_list()
+        f1, f2, f3, f4, f5 = st.columns([1.8, 1.3, 1.0, 1.2, 1.2])
+        with f1:
+            sym_input = st.text_input("标的名称或代码", placeholder="如 招商银行 / 600036.SH / 上证指数", key="pa_add_sym")
+        with f2:
+            tier_input = st.selectbox(
+                "档位类型",
+                ["普通击球区", "深度击球区", "黄金击球区", "止盈警戒", "备货观察"],
+                key="pa_add_tier",
+            )
+        with f3:
+            cond_input = st.selectbox("触发方向", ["<=", ">="], index=0, key="pa_add_cond",
+                                      format_func=lambda c: "跌破(<=)" if c == "<=" else "涨破(>=)")
+        with f4:
+            px_input = st.number_input("目标价", min_value=0.01, value=10.0, step=0.1, format="%.3f", key="pa_add_px")
+        with f5:
+            mode_input = st.selectbox("冷却模式", ["cooldown", "once"], key="pa_add_mode",
+                                      format_func=lambda m: f"冷却{PRICE_ALERT_DEFAULT_COOLDOWN_DAYS}天" if m == "cooldown" else "单次触发")
+
+        if st.button("➕ 保存价位提醒规则", key="pa_add_btn"):
+            code, dname, _ = resolve_instrument_code(sym_input, inst_df=inst_df)
+            if not code:
+                st.error("❌ 未能识别该标的名称或代码，请输入完整 6 位代码（如 600036.SH）")
+            else:
+                upsert_price_alert(
+                    ts_code=code,
+                    target_price=float(px_input),
+                    tier=tier_input,
+                    condition=cond_input,
+                    name=dname,
+                    trigger_mode=mode_input,
+                )
+                st.cache_data.clear()
+                st.session_state["pa_last_feedback"] = (
+                    "success",
+                    f"✅ 已保存规则: {dname} ({code}) {tier_input} {cond_input} {px_input:g}",
+                )
+                st.toast("价位规则已保存", icon="💾")
+                st.rerun()
+
+        if not alerts_df.empty:
+            st.markdown("---")
+            rule_opts = {
+                int(r["id"]): (
+                    f"#{int(r['id'])} | {r.get('name') or r['ts_code']} ({r['ts_code']}) "
+                    f"[{r['tier']} {r['condition']} {float(r['target_price']):g}] "
+                    f"{'🟢启用' if int(r['enabled']) == 1 else '⏸️暂停'}"
+                )
+                for _, r in alerts_df.iterrows()
+            }
+            sel_aid = st.selectbox("选择规则进行操作", list(rule_opts.keys()),
+                                   format_func=lambda k: rule_opts[k], key="pa_manage_id")
+            b1, b2, b3, b4 = st.columns(4)
+            with b1:
+                if st.button("🟢 启用规则", key="pa_en_btn", width="stretch"):
+                    set_price_alert_enabled(sel_aid, True)
+                    st.cache_data.clear()
+                    st.toast("已启用该规则", icon="🟢")
+                    st.rerun()
+            with b2:
+                if st.button("⏸️ 暂停规则", key="pa_dis_btn", width="stretch"):
+                    set_price_alert_enabled(sel_aid, False)
+                    st.cache_data.clear()
+                    st.toast("已暂停该规则", icon="⏸️")
+                    st.rerun()
+            with b3:
+                if st.button("🔄 重置冷却期", key="pa_rst_btn", width="stretch"):
+                    reset_price_alert_cooldown(sel_aid)
+                    st.cache_data.clear()
+                    st.toast("已重置冷却期并启用", icon="🔄")
+                    st.rerun()
+            with b4:
+                if st.button("🗑️ 删除该规则", key="pa_del_btn", width="stretch"):
+                    delete_price_alert(sel_aid)
+                    st.cache_data.clear()
+                    st.toast("已删除该价位规则", icon="🗑️")
+                    st.rerun()
+
+    # ---------- 4. 备货区 & 投资教训备忘 ----------
+    with st.expander("📝 备货区与投资教训（交易铁律备忘）", expanded=False):
+        notes_df = get_investment_notes()
+        if notes_df is not None and not notes_df.empty:
+            for _, nr in notes_df.iterrows():
+                cat = nr.get("category", "")
+                icon = "🚨" if cat == "投资教训" else "📦"
+                date_txt = f" [{nr['note_date']}]" if nr.get("note_date") else ""
+                imp_txt = f" — 后果: **{nr['impact']}**" if nr.get("impact") else ""
+                nc1, nc2 = st.columns([5, 0.8])
+                with nc1:
+                    st.markdown(f"{icon} **{cat}**{date_txt}: {nr['content']}{imp_txt}")
+                with nc2:
+                    if st.button("删除", key=f"del_note_{int(nr['id'])}"):
+                        delete_investment_note(int(nr["id"]))
+                        st.toast("已删除备忘", icon="🗑️")
+                        st.rerun()
+        else:
+            st.info("暂无备货区或投资教训记录，导入目标价 Excel 或在下方手动添加即可。")
+
+        nl1, nl2, nl3 = st.columns([1.2, 3.2, 1.2])
+        with nl1:
+            n_cat = st.selectbox("分类", ["投资教训", "备货区"], key="pa_note_cat")
+        with nl2:
+            n_content = st.text_input("内容", placeholder="记录备货标的或必须严格遵守的风控铁律", key="pa_note_txt")
+        with nl3:
+            n_imp = st.text_input("日期/后果(可选)", placeholder="如 2026.3.3 亏7k", key="pa_note_imp")
+        if st.button("💾 添加备忘记录", key="pa_note_add"):
+            if not n_content.strip():
+                st.warning("请先填写备货标的或投资教训内容")
+            else:
+                upsert_investment_note(category=n_cat, title=n_cat, content=n_content.strip(), impact=n_imp.strip())
+                st.session_state["pa_last_feedback"] = ("success", f"✅ 已保存{n_cat}备忘")
+                st.toast("备忘已保存", icon="📝")
+                st.rerun()
 

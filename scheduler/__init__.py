@@ -17,14 +17,17 @@ from datetime import datetime
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
 
 from core.config import (
     SCHEDULER_ENABLED,
     SCHEDULER_HOUR,
     SCHEDULER_MINUTE,
+    PRICE_ALERT_INTERVAL_MINUTES,
     PROJECT_ROOT,
     LOG_DIR,
+    beijing_now,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,7 +66,7 @@ def scan_and_notify(force: bool = False):
     from engine.scanner import scan_signals
     from notifier.push import notify_signals, notify_position_summary
 
-    job_key = f"scan_and_notify:{datetime.now().strftime('%Y%m%d')}"
+    job_key = f"scan_and_notify:{beijing_now().strftime('%Y%m%d')}"
     if not force:
         try:
             if notification_already_sent(job_key):
@@ -174,6 +177,19 @@ def scan_and_notify(force: bool = False):
     except Exception as e:
         logger.error(f"持仓盈亏日报推送发生异常: {e}", exc_info=True)
 
+    # ---------- 2.5 收盘后兜底检查击球区价位提醒 ----------
+    try:
+        from services.alert_service import check_and_notify_price_alerts
+        pa_res = check_and_notify_price_alerts(
+            use_realtime=True,
+            allow_daily_fallback=True,
+            source_label="盘后收盘兜底",
+        )
+        if pa_res.get("triggered_count", 0) > 0:
+            logger.info(f"盘后价位提醒完成: 命中 {pa_res['triggered_count']} 只标的 (pushed={pa_res['pushed']})")
+    except Exception as e_pa:
+        logger.warning(f"盘后价位提醒检查跳过: {e_pa}")
+
     # 仅在扫描与推送均未抛出异常时登记幂等键；否则保留重试机会，防止瞬时故障锁死当日通知
     if job_key and scan_ok and pos_ok:
         try:
@@ -229,6 +245,38 @@ def update_data_job():
     logger.info("=" * 50)
 
 
+def is_intraday_trading_window(now: datetime | None = None) -> bool:
+    """判断当前是否处于 A 股周一至周五盘中交易监测时段（09:30~11:32, 13:00~15:05，北京时间）。"""
+    cur = now or beijing_now()
+    if cur.weekday() >= 5:
+        return False
+    hhmm = cur.hour * 100 + cur.minute
+    return (930 <= hhmm <= 1132) or (1300 <= hhmm <= 1505)
+
+
+def check_price_alerts_job(force: bool = False):
+    """盘中每 5 分钟执行一次轻量价位提醒巡检（仅拉受监控标的盘口，不写日线库）。"""
+    if not force and not is_intraday_trading_window():
+        return
+    try:
+        from services.alert_service import check_and_notify_price_alerts
+        res = check_and_notify_price_alerts(
+            use_realtime=True,
+            allow_daily_fallback=False,
+            force=force,
+            source_label=f"盘中{PRICE_ALERT_INTERVAL_MINUTES}分钟巡检",
+            require_today_quote=(not force),
+        )
+        if res.get("triggered_count", 0) > 0:
+            logger.info(
+                f"盘中价位提醒命中 {res['triggered_count']} 只标的 (pushed={res['pushed']})"
+            )
+        elif res.get("checked", 0) > 0:
+            logger.info(f"盘中5分钟价位巡检完成: 检查 {res['checked']} 只标的，暂无新命中")
+    except Exception as e:
+        logger.error(f"盘中价位提醒巡检异常: {e}", exc_info=True)
+
+
 def start():
     """启动后台定时调度器"""
     global _scheduler, _LOG_HANDLER
@@ -248,10 +296,14 @@ def start():
         fh = logging.handlers.RotatingFileHandler(
             log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
         )
+        fh.setLevel(logging.INFO)
         fh.setFormatter(logging.Formatter(
             "%(asctime)s [%(levelname)s] %(message)s"
         ))
-        logging.getLogger().addHandler(fh)
+        root_logger = logging.getLogger()
+        if root_logger.level == logging.NOTSET or root_logger.level > logging.INFO:
+            root_logger.setLevel(logging.INFO)
+        root_logger.addHandler(fh)
         _LOG_HANDLER = fh
 
     # 创建后台调度器
@@ -274,6 +326,18 @@ def start():
         ),
         id="daily_data_update",
         name="每日数据更新",
+        replace_existing=True,
+    )
+
+    # 注册盘中 5 分钟价位/击球区提醒轮询任务
+    _scheduler.add_job(
+        check_price_alerts_job,
+        trigger=IntervalTrigger(
+            minutes=PRICE_ALERT_INTERVAL_MINUTES,
+            timezone="Asia/Shanghai",
+        ),
+        id="price_alert_intraday",
+        name=f"盘中{PRICE_ALERT_INTERVAL_MINUTES}分钟价位提醒",
         replace_existing=True,
     )
 

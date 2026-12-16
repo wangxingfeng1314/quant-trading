@@ -1,4 +1,5 @@
 """A股量化交易系统 - Streamlit入口"""
+import atexit
 import os
 import subprocess
 import sys
@@ -7,6 +8,15 @@ from app.st_utils import get_dual_stack_server_address, register_static_mimetype
 
 if __name__ == "__main__":
     register_static_mimetypes()
+    try:
+        from data.storage import init_db
+        import scheduler as _scheduler
+
+        init_db()
+        _scheduler.start()
+        atexit.register(_scheduler.stop)
+    except Exception:
+        pass
     listen_addr = os.getenv("STREAMLIT_SERVER_ADDRESS") or get_dual_stack_server_address()
     listen_port = os.getenv("STREAMLIT_SERVER_PORT", "8501")
     browser_addr = os.getenv("STREAMLIT_BROWSER_SERVER_ADDRESS", "127.0.0.1")

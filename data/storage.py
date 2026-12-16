@@ -393,6 +393,34 @@ _MIGRATIONS = (
              "holding_days INTEGER DEFAULT 0, note TEXT DEFAULT '', "
              "created_at TEXT)"]),
     (8, [("position", "strategy", "TEXT DEFAULT ''")], []),
+    (9, [], [
+        "CREATE TABLE IF NOT EXISTS price_alert ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "ts_code TEXT NOT NULL, "
+        "name TEXT DEFAULT '', "
+        "tier TEXT NOT NULL DEFAULT '普通击球区', "
+        "condition TEXT NOT NULL DEFAULT '<=', "
+        "target_price REAL NOT NULL, "
+        "trigger_mode TEXT DEFAULT 'cooldown', "
+        "cooldown_days INTEGER DEFAULT 3, "
+        "enabled INTEGER DEFAULT 1, "
+        "note TEXT DEFAULT '', "
+        "last_triggered_at TEXT DEFAULT '', "
+        "last_triggered_price REAL, "
+        "created_at TEXT, "
+        "updated_at TEXT, "
+        "UNIQUE(ts_code, tier, condition))",
+        "CREATE INDEX IF NOT EXISTS idx_price_alert_code ON price_alert(ts_code)",
+        "CREATE TABLE IF NOT EXISTS investment_note ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "category TEXT NOT NULL DEFAULT '备货区', "
+        "title TEXT DEFAULT '', "
+        "content TEXT NOT NULL, "
+        "note_date TEXT DEFAULT '', "
+        "impact TEXT DEFAULT '', "
+        "created_at TEXT, "
+        "UNIQUE(category, title, content))",
+    ]),
 )
 
 
@@ -631,6 +659,38 @@ def init_db():
                 created_at   TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_journal_date ON real_trade_journal(trade_date);
+
+            -- 价位/击球区提醒表（支持个股、ETF与指数的多档击球区/止盈提醒）
+            CREATE TABLE IF NOT EXISTS price_alert (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_code              TEXT NOT NULL,
+                name                 TEXT DEFAULT '',
+                tier                 TEXT NOT NULL DEFAULT '普通击球区',
+                condition            TEXT NOT NULL DEFAULT '<=',
+                target_price         REAL NOT NULL,
+                trigger_mode         TEXT DEFAULT 'cooldown',
+                cooldown_days        INTEGER DEFAULT 3,
+                enabled              INTEGER DEFAULT 1,
+                note                 TEXT DEFAULT '',
+                last_triggered_at    TEXT DEFAULT '',
+                last_triggered_price REAL,
+                created_at           TEXT,
+                updated_at           TEXT,
+                UNIQUE(ts_code, tier, condition)
+            );
+            CREATE INDEX IF NOT EXISTS idx_price_alert_code ON price_alert(ts_code);
+
+            -- 备货区与投资教训备忘表
+            CREATE TABLE IF NOT EXISTS investment_note (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                category   TEXT NOT NULL DEFAULT '备货区',
+                title      TEXT DEFAULT '',
+                content    TEXT NOT NULL,
+                note_date  TEXT DEFAULT '',
+                impact     TEXT DEFAULT '',
+                created_at TEXT,
+                UNIQUE(category, title, content)
+            );
         """)
 
         # 执行版本化迁移（新增列已全部由 _MIGRATIONS 声明式覆盖，
@@ -1467,7 +1527,7 @@ def add_to_watchlist(ts_code: str, note: str = "", group_name: str = "", recomme
     from datetime import datetime
     with get_conn() as conn:
         existing = conn.execute(
-            "SELECT group_name, recommended_strategy FROM watchlist WHERE ts_code = ?",
+            "SELECT group_name, recommended_strategy, note FROM watchlist WHERE ts_code = ?",
             (ts_code,)
         ).fetchone()
         if existing:
@@ -1475,6 +1535,8 @@ def add_to_watchlist(ts_code: str, note: str = "", group_name: str = "", recomme
                 group_name = existing[0]
             if not recommended_strategy and existing[1]:
                 recommended_strategy = existing[1]
+            if not note and existing[2]:
+                note = existing[2]
 
         conn.execute(
             """INSERT OR REPLACE INTO watchlist 
@@ -1997,3 +2059,188 @@ def get_valuation_map(ts_codes: list[str] = None) -> dict:
         logger.debug(f"读取 stock_valuation 跳过: {e}")
         return {}
     return result
+
+
+# ============================================================
+# 价位提醒 / 击球区 (price_alert) 与 备忘录 (investment_note) 表操作
+# ============================================================
+
+def upsert_price_alert(
+    ts_code: str,
+    target_price: float,
+    tier: str = "普通击球区",
+    condition: str = "<=",
+    name: str = "",
+    trigger_mode: str = "cooldown",
+    cooldown_days: int = 3,
+    enabled: int = 1,
+    note: str = "",
+) -> int:
+    """新增或更新价位提醒规则（按 ts_code + tier + condition 幂等覆盖目标价并保留触发历史）。"""
+    code = str(ts_code or "").strip().upper()
+    tier_s = str(tier or "普通击球区").strip()
+    cond_s = ">=" if str(condition).strip() == ">=" else "<="
+    px = float(target_price)
+    if not code or px <= 0:
+        raise ValueError("标的代码与目标价必须有效且目标价 > 0")
+    mode_s = "once" if str(trigger_mode).strip() == "once" else "cooldown"
+    cd_days = max(0, int(cooldown_days))
+    en_val = 1 if enabled else 0
+    now_iso = datetime.now().isoformat()
+
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT id, name, note, last_triggered_at, last_triggered_price "
+            "FROM price_alert WHERE ts_code = ? AND tier = ? AND condition = ?",
+            (code, tier_s, cond_s),
+        ).fetchone()
+        if existing:
+            aid = int(existing[0])
+            keep_name = str(name or "").strip() or (existing[1] or "")
+            keep_note = str(note or "").strip() or (existing[2] or "")
+            conn.execute(
+                "UPDATE price_alert SET name=?, target_price=?, trigger_mode=?, "
+                "cooldown_days=?, enabled=?, note=?, updated_at=? WHERE id=?",
+                (keep_name, px, mode_s, cd_days, en_val, keep_note, now_iso, aid),
+            )
+            return aid
+        cur = conn.execute(
+            "INSERT INTO price_alert "
+            "(ts_code, name, tier, condition, target_price, trigger_mode, cooldown_days, "
+            "enabled, note, last_triggered_at, last_triggered_price, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,'',NULL,?,?)",
+            (code, str(name or "").strip(), tier_s, cond_s, px, mode_s, cd_days, en_val,
+             str(note or "").strip(), now_iso, now_iso),
+        )
+        return int(cur.lastrowid)
+
+
+def get_price_alerts(enabled_only: bool = False, ts_code: str = "") -> pd.DataFrame:
+    """获取价位提醒规则列表（表不存在时安全返回空 DataFrame）。"""
+    where = []
+    params = []
+    if enabled_only:
+        where.append("enabled = 1")
+    if ts_code:
+        where.append("ts_code = ?")
+        params.append(str(ts_code).strip().upper())
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    try:
+        with get_conn() as conn:
+            return pd.read_sql(
+                f"SELECT * FROM price_alert {where_sql} ORDER BY ts_code, target_price DESC, id",
+                conn,
+                params=params,
+            )
+    except Exception as e:
+        logger.debug(f"读取 price_alert 跳过: {e}")
+        return pd.DataFrame()
+
+
+def set_price_alert_enabled(alert_id: int, enabled: bool) -> None:
+    """启用或暂停指定价位提醒规则。"""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE price_alert SET enabled = ?, updated_at = ? WHERE id = ?",
+            (1 if enabled else 0, datetime.now().isoformat(), int(alert_id)),
+        )
+
+
+def reset_price_alert_cooldown(alert_id: int) -> None:
+    """重置价位提醒的冷却记录并重新启用。"""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE price_alert SET last_triggered_at = '', last_triggered_price = NULL, "
+            "enabled = 1, updated_at = ? WHERE id = ?",
+            (datetime.now().isoformat(), int(alert_id)),
+        )
+
+
+def mark_price_alert_triggered(
+    alert_id: int,
+    triggered_price: float,
+    triggered_at: str = "",
+) -> None:
+    """记录价位提醒触发时间与成交价；若规则为 once 模式则自动暂停。"""
+    ts_str = triggered_at or datetime.now().isoformat()
+    now_iso = datetime.now().isoformat()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT trigger_mode FROM price_alert WHERE id = ?", (int(alert_id),)
+        ).fetchone()
+        disable = bool(row and row[0] == "once")
+        if disable:
+            conn.execute(
+                "UPDATE price_alert SET last_triggered_at = ?, last_triggered_price = ?, "
+                "enabled = 0, updated_at = ? WHERE id = ?",
+                (ts_str, float(triggered_price), now_iso, int(alert_id)),
+            )
+        else:
+            conn.execute(
+                "UPDATE price_alert SET last_triggered_at = ?, last_triggered_price = ?, "
+                "updated_at = ? WHERE id = ?",
+                (ts_str, float(triggered_price), now_iso, int(alert_id)),
+            )
+
+
+def delete_price_alert(alert_id: int) -> None:
+    """删除单条价位提醒规则。"""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM price_alert WHERE id = ?", (int(alert_id),))
+
+
+def upsert_investment_note(
+    category: str,
+    content: str,
+    title: str = "",
+    note_date: str = "",
+    impact: str = "",
+) -> int:
+    """保存或去重写入备货区 / 投资教训记录。"""
+    cat = str(category or "备货区").strip()
+    cont = str(content or "").strip()
+    ttl = str(title or "").strip()
+    if not cont:
+        raise ValueError("备忘内容不能为空")
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT id FROM investment_note WHERE category = ? AND title = ? AND content = ?",
+            (cat, ttl, cont),
+        ).fetchone()
+        if existing:
+            nid = int(existing[0])
+            if note_date or impact:
+                conn.execute(
+                    "UPDATE investment_note SET note_date = ?, impact = ? WHERE id = ?",
+                    (str(note_date or "").strip(), str(impact or "").strip(), nid),
+                )
+            return nid
+        cur = conn.execute(
+            "INSERT INTO investment_note (category, title, content, note_date, impact, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (cat, ttl, cont, str(note_date or "").strip(), str(impact or "").strip(),
+             datetime.now().isoformat()),
+        )
+        return int(cur.lastrowid)
+
+
+def get_investment_notes(category: str = "") -> pd.DataFrame:
+    """获取备货区或投资教训备忘列表。"""
+    try:
+        with get_conn() as conn:
+            if category:
+                return pd.read_sql(
+                    "SELECT * FROM investment_note WHERE category = ? ORDER BY id DESC",
+                    conn,
+                    params=[str(category).strip()],
+                )
+            return pd.read_sql("SELECT * FROM investment_note ORDER BY category, id DESC", conn)
+    except Exception as e:
+        logger.debug(f"读取 investment_note 跳过: {e}")
+        return pd.DataFrame()
+
+
+def delete_investment_note(note_id: int) -> None:
+    """删除单条备忘录记录。"""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM investment_note WHERE id = ?", (int(note_id),))

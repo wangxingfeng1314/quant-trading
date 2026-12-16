@@ -22,10 +22,14 @@ SIDEBAR_EXTRA = """
         border-right: 1px solid #1e2a44;
     }
     section[data-testid="stSidebar"] .stRadio > div[role="radiogroup"] > label {
-        padding: 8px 12px;
+        padding: 7px 12px;
         border-radius: 8px;
         transition: all .15s ease;
         font-weight: 500;
+    }
+    section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+        font-size: 0.8rem !important;
+        line-height: 1.45 !important;
     }
     section[data-testid="stSidebar"] .stRadio > div[role="radiogroup"] > label:hover {
         background: rgba(239, 83, 80, 0.08);
@@ -52,17 +56,19 @@ MAIN_EXTRA = """
     }
     [data-testid="stHeader"] {
         background: transparent !important;
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
         height: 2.5rem !important;
     }
 
-    /* ===== 消除顶部空白 div 与过大间距 ===== */
+    /* ===== 消除顶部空白 div 与过大间距（留足顶部空隙避开 Deploy 工具栏） ===== */
     .main .block-container,
     div[data-testid="stMainBlockContainer"],
     [data-testid="stAppViewBlockContainer"] {
-        padding-top: 1.8rem !important;
+        padding-top: 3.4rem !important;
         padding-bottom: 4rem !important;
-        padding-left: 2.5rem !important;
-        padding-right: 2.5rem !important;
+        padding-left: 2rem !important;
+        padding-right: 2rem !important;
         max-width: 100% !important;
     }
 
@@ -121,12 +127,18 @@ MAIN_EXTRA = """
         box-shadow: 0 4px 16px rgba(0,0,0,0.25);
     }
 
-    /* ===== 指标卡片 ===== */
+    /* ===== 指标卡片（统一行高、防止阶梯参差） ===== */
     [data-testid="stMetric"] {
         background: linear-gradient(160deg, #131c30 0%, #0f1728 100%);
         border: 1px solid #1e2a44;
         border-radius: 12px;
-        padding: 14px 16px;
+        padding: 12px 14px;
+        min-height: 122px !important;
+        height: 100% !important;
+        box-sizing: border-box !important;
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: flex-start !important;
         box-shadow: 0 4px 16px rgba(0,0,0,0.25);
         transition: transform .15s ease, border-color .15s ease;
     }
@@ -136,23 +148,30 @@ MAIN_EXTRA = """
     }
     [data-testid="stMetric"] label {
         color: #8b98b8 !important;
-        font-size: 0.85rem !important;
+        font-size: 0.82rem !important;
+        line-height: 1.3 !important;
     }
     [data-testid="stMetricValue"] {
         color: #e8edf7 !important;
         font-weight: 700;
-        font-size: 1.35rem !important;
+        font-size: 1.28rem !important;
+        line-height: 1.25 !important;
     }
-    [data-testid="stMetricDelta"] { font-size: 0.85rem !important; }
+    [data-testid="stMetricDelta"] { font-size: 0.82rem !important; }
     [data-testid="stMetricDelta"] [data-testid="stMetricDeltaIcon"] { display: none; }
 
-    /* ===== 按钮 ===== */
-    .stButton > button, .stDownloadButton > button {
+    /* ===== 按钮（禁止窄列单字竖排折行） ===== */
+    .stButton > button,
+    .stDownloadButton > button,
+    [data-testid="stPopover"] > button {
         border-radius: 8px;
         border: 1px solid #2a3a5e;
         background: linear-gradient(180deg, #182338 0%, #131c30 100%);
         color: #dbe2ee;
         font-weight: 500;
+        white-space: nowrap !important;
+        padding: 0.4rem 0.62rem !important;
+        min-height: 38px !important;
         transition: all .15s ease;
     }
     .stButton > button:hover {
@@ -173,14 +192,16 @@ MAIN_EXTRA = """
 
     /* ===== 标签页 ===== */
     .stTabs [data-baseweb="tab-list"] {
-        gap: 6px;
+        gap: 4px;
         background: transparent;
         border-bottom: 1px solid #1e2a44;
     }
     .stTabs [data-baseweb="tab"] {
         border-radius: 8px 8px 0 0;
-        padding: 8px 18px;
+        padding: 7px 11px;
         color: #8b98b8;
+        font-size: 0.88rem;
+        white-space: nowrap !important;
         transition: all .15s ease;
     }
     .stTabs [data-baseweb="tab"]:hover { color: #dbe2ee; }
@@ -460,13 +481,7 @@ def inject_page_transition_js():
     })();
     </script>
     """
-    if hasattr(st, "iframe"):
-        try:
-            st.iframe(js_code, height="content")
-        except Exception:
-            components.html(js_code, height=0)
-    else:
-        components.html(js_code, height=0)
+    components.html(js_code, height=0)
 
 
 def card_html(title: str, content_html: str, accent: str = "#ef5350") -> str:

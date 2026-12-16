@@ -14,9 +14,23 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _decode_subprocess_output(raw: bytes | str | None) -> str:
+    """安全解码 Windows 子进程输出（兼容 UTF-8 与中文系统默认 GBK/CP936）。"""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for enc in ("utf-8", "gbk", "cp936"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def get_scheduler_status_caption() -> str:
     """获取侧边栏定时任务状态文案（兼容 Linux/Docker 心跳与 Windows 计划任务）"""
-    from core.config import SCHEDULER_ENABLED, SCHEDULER_HOUR, SCHEDULER_MINUTE
+    from core.config import PRICE_ALERT_INTERVAL_MINUTES, SCHEDULER_ENABLED, SCHEDULER_HOUR, SCHEDULER_MINUTE
 
     schedule_str = f"{SCHEDULER_HOUR:02d}:{SCHEDULER_MINUTE:02d}"
 
@@ -44,14 +58,25 @@ def get_scheduler_status_caption() -> str:
             if hb_status == "disabled":
                 return "⏰ 定时任务: 已禁用"
 
+    try:
+        import scheduler as _sched
+        st_info = _sched.get_status()
+        if st_info.get("running"):
+            return f"⏰ 调度运行中 · {schedule_str}更新 · 盘中{PRICE_ALERT_INTERVAL_MINUTES}m"
+    except Exception:
+        pass
+
     if _is_windows():
         try:
+            # 必须以 bytes 读取再用 _decode_subprocess_output 解码，避免 PYTHONUTF8/UTF-8 模式下
+            # subprocess._readerthread 读取 Windows GBK 管道输出时抛出 UnicodeDecodeError
             result = subprocess.run(
                 ["schtasks", "/query", "/tn", "QuantTrading-DataUpdate", "/fo", "LIST", "/v"],
-                capture_output=True, text=True, timeout=3,
+                capture_output=True, text=False, timeout=3,
             )
             if result.returncode == 0:
-                for line in result.stdout.split("\n"):
+                stdout_text = _decode_subprocess_output(result.stdout)
+                for line in stdout_text.splitlines():
                     if "下次运行时间" in line or "状态" in line:
                         return f"⏰ {line.strip()}"
                 return f"⏰ 定时任务: {schedule_str} 每日执行"
@@ -115,25 +140,26 @@ def chinese_date_input(label: str, default_start: date = None,
     from core.config import DATA_START_DATE
     today = date.today()
     all_start = datetime.strptime(DATA_START_DATE, "%Y%m%d").date()
-    presets = {
-        "近1月": (today - timedelta(days=30), today),
-        "近3月": (today - timedelta(days=90), today),
-        "近半年": (today - timedelta(days=180), today),
-        "近1年": (today - timedelta(days=365), today),
-        "全部": (all_start, today),
-    }
-    pc = st.columns(len(presets))
-    for col, (label_p, (s, e)) in zip(pc, presets.items()):
-        with col:
-            if st.button(label_p, key=f"{key}_preset_{label_p}",
-                         width="stretch"):
-                st.session_state[f"{key}_sy"] = s.year
-                st.session_state[f"{key}_sm"] = s.month
-                st.session_state[f"{key}_sd"] = s.day
-                st.session_state[f"{key}_ey"] = e.year
-                st.session_state[f"{key}_em"] = e.month
-                st.session_state[f"{key}_ed"] = e.day
-                st.rerun()
+    presets_list = [
+        ("近1月", today - timedelta(days=30), today),
+        ("近3月", today - timedelta(days=90), today),
+        ("近半年", today - timedelta(days=180), today),
+        ("近1年", today - timedelta(days=365), today),
+        ("全部", all_start, today),
+    ]
+    for chunk in (presets_list[:3], presets_list[3:]):
+        pc = st.columns(len(chunk))
+        for col, (label_p, s, e) in zip(pc, chunk):
+            with col:
+                if st.button(label_p, key=f"{key}_preset_{label_p}",
+                             width="stretch"):
+                    st.session_state[f"{key}_sy"] = s.year
+                    st.session_state[f"{key}_sm"] = s.month
+                    st.session_state[f"{key}_sd"] = s.day
+                    st.session_state[f"{key}_ey"] = e.year
+                    st.session_state[f"{key}_em"] = e.month
+                    st.session_state[f"{key}_ed"] = e.day
+                    st.rerun()
 
     # ---------- 开始日期 ----------
     st.caption("开始日期")
@@ -195,12 +221,12 @@ def _build_chinese_dataframe_html(df: pd.DataFrame, height: int = 400) -> str:
     raw_table = df.to_html(index=False, escape=False, na_rep="-")
     table_html = "\n".join(line.strip() for line in raw_table.splitlines() if line.strip())
     css = (
-        ".quant-table-wrap table{width:100%;border-collapse:collapse;font-size:14px;}"
-        ".quant-table-wrap th{background-color:#131c30;color:#8b98b8;padding:8px 12px;"
-        "text-align:left !important;position:sticky;top:0;z-index:1;"
+        ".quant-table-wrap table{min-width:100%;width:max-content;border-collapse:collapse;font-size:13.5px;font-variant-numeric:tabular-nums;}"
+        ".quant-table-wrap th{background-color:#131c30;color:#8b98b8;padding:9px 12px;"
+        "text-align:left !important;position:sticky;top:0;z-index:1;white-space:nowrap;"
         "border-bottom:2px solid #2a3a5e;font-weight:600;}"
-        ".quant-table-wrap td{padding:6px 12px;border-bottom:1px solid #1e2a44;"
-        "color:#dbe2ee;background-color:#0d1526;}"
+        ".quant-table-wrap td{padding:7px 12px;border-bottom:1px solid #1e2a44;"
+        "color:#dbe2ee;background-color:#0d1526;white-space:nowrap;}"
         ".quant-table-wrap tr:hover td{background-color:#182338;}"
     )
     parts = [

@@ -1484,3 +1484,107 @@ def update_all_indices(start_date: str = "", end_date: str = "") -> int:
             total += len(df)                                  # 累计记录数
     logger.info(f"指数数据更新完成，共 {total} 条")
     return total
+
+
+# ============================================================
+# 轻量实时盘口快照（供盘中价位提醒 5 分钟巡检与看板预览）
+# ============================================================
+
+def _to_tencent_symbol(ts_code: str) -> str:
+    """将 000001.SH / 399006.SZ / 600036.SH 转换为腾讯 qt.gtimg.cn 代码格式。"""
+    raw = str(ts_code or "").strip().upper()
+    if "." not in raw:
+        return ""
+    sym, exch = raw.split(".", 1)
+    if exch in ("SH", "SZ") and sym.isdigit() and len(sym) == 6:
+        return f"{exch.lower()}{sym}"
+    if exch == "BJ" and sym.isdigit() and len(sym) == 6:
+        return f"bj{sym}"
+    return ""
+
+
+def parse_tencent_quote_payload(text: str, tx_to_ts: dict[str, str]) -> dict[str, dict]:
+    """解析腾讯行情接口返回的批量响应文本为 {ts_code: {...}} 字典。"""
+    quotes: dict[str, dict] = {}
+    if not text:
+        return quotes
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line or "=" not in line or "~" not in line:
+            continue
+        lhs, rhs = line.split("=", 1)
+        tx_sym = lhs.strip().removeprefix("v_").lower()
+        ts_code = tx_to_ts.get(tx_sym)
+        if not ts_code:
+            continue
+        parts = rhs.strip().strip('";').split("~")
+        if len(parts) < 35:
+            continue
+        try:
+            price = float(parts[3])
+            if not pd.notna(price) or price <= 0:
+                continue
+            prev_close = float(parts[4]) if parts[4] else 0.0
+            open_px = float(parts[5]) if parts[5] else price
+            pct_chg = float(parts[32]) if parts[32] else (
+                ((price / prev_close) - 1.0) * 100.0 if prev_close > 0 else 0.0
+            )
+            high_px = float(parts[33]) if parts[33] else price
+            low_px = float(parts[34]) if parts[34] else price
+        except (TypeError, ValueError):
+            continue
+        quotes[ts_code] = {
+            "ts_code": ts_code,
+            "name": str(parts[1]).strip(),
+            "price": price,
+            "prev_close": prev_close if prev_close > 0 else price,
+            "open": open_px if open_px > 0 else price,
+            "high": high_px if high_px > 0 else price,
+            "low": low_px if low_px > 0 else price,
+            "pct_chg": pct_chg,
+            "quote_time": str(parts[30]).strip(),
+            "is_realtime": True,
+        }
+    return quotes
+
+
+def fetch_realtime_quotes(ts_codes: list[str], timeout: float = 5.0) -> dict[str, dict]:
+    """批量抓取指定股票/ETF/指数的盘中最新价（轻量不写库，失败静默返回空字典）。"""
+    clean_codes = list(dict.fromkeys(str(c).strip().upper() for c in (ts_codes or []) if str(c).strip()))
+    tx_to_ts: dict[str, str] = {}
+    for code in clean_codes:
+        tx_sym = _to_tencent_symbol(code)
+        if tx_sym:
+            tx_to_ts[tx_sym] = code
+    if not tx_to_ts:
+        return {}
+
+    import time
+    import requests
+
+    quotes: dict[str, dict] = {}
+    tx_list = list(tx_to_ts.keys())
+    for idx in range(0, len(tx_list), 50):
+        batch = tx_list[idx:idx + 50]
+        url = f"https://qt.gtimg.cn/q={','.join(batch)}"
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = requests.get(
+                    url,
+                    timeout=timeout,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                if resp.status_code == 200 and resp.content:
+                    text = resp.content.decode("gbk", errors="ignore")
+                    quotes.update(parse_tencent_quote_payload(text, tx_to_ts))
+                    last_err = None
+                    break
+                last_err = RuntimeError(f"HTTP {resp.status_code}")
+            except Exception as e:
+                last_err = e
+            if attempt == 0:
+                time.sleep(0.4)
+        if last_err is not None:
+            logger.warning(f"腾讯实时行情抓取跳过 ({len(batch)}只): {last_err}")
+    return quotes

@@ -122,6 +122,12 @@ SCHEDULER_HOUR = int(os.getenv("SCHEDULER_HOUR", "15"))
 SCHEDULER_MINUTE = int(os.getenv("SCHEDULER_MINUTE", "10"))
 # 定时任务分钟（默认 10分）
 
+PRICE_ALERT_INTERVAL_MINUTES = max(1, int(os.getenv("PRICE_ALERT_INTERVAL_MINUTES", "5")))
+# 盘中自选股/指数价位提醒轮询间隔（分钟，默认 5 分钟）
+
+PRICE_ALERT_DEFAULT_COOLDOWN_DAYS = max(0, int(os.getenv("PRICE_ALERT_DEFAULT_COOLDOWN_DAYS", "3")))
+# 同一价位档位触发后的默认冷却交易日数（默认 3 天；once 模式触发一次后自动暂停）
+
 # ============================================================
 # 日志目录管理
 # ============================================================
@@ -268,4 +274,16 @@ def setup_logging(name: str = "quant", level: int = logging.INFO, log_filename: 
 
 # 默认配置全局日志记录器
 default_logger = setup_logging()
+
+
+def beijing_now():
+    """返回北京时间 naive datetime（兼容 Linux/Docker 默认 UTC 系统时区）。"""
+    from datetime import datetime, timedelta, timezone
+
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
 

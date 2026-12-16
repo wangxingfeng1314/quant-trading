@@ -73,7 +73,7 @@ def _show_scan():
     except Exception:
         pass
 
-    col1, col2 = st.columns(2)
+    col1, col2 = st.columns([1.45, 1.0])
     with col1:
         strategy_names = list(STRATEGY_REGISTRY.keys())
         selected_strategies = st.multiselect(

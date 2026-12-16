@@ -172,22 +172,23 @@ def _show_run_backtest():
             templates = json.loads(template_file.read_text(encoding="utf-8")) \
                 if template_file.exists() else {}
 
-            col_t1, col_t2 = st.columns([3, 1])
+            col_t1, col_t2 = st.columns([3, 1], vertical_alignment="bottom")
             with col_t1:
                 saved_names = list(templates.keys())
-                load_options = ["", "📌 当前参数"]
+                load_options = ["(不使用模板)", "📌 当前参数"]
                 load_options += [n for n in saved_names if n != "__current__"]
                 load_name = st.selectbox(
                     "加载已保存的参数模板",
                     load_options,
                     key="bt_load_template",
                 )
-                # 映射"当前参数"到特殊键
+                # 映射"当前参数"与占位项
                 if load_name == "📌 当前参数":
                     load_name = "__current__"
+                elif load_name == "(不使用模板)":
+                    load_name = ""
             with col_t2:
-                st.markdown("")  # 占位
-                if saved_names and st.button("🗑️ 删除", key="bt_del_template"):
+                if saved_names and st.button("🗑️ 删除", key="bt_del_template", width="stretch"):
                     if load_name and load_name in templates:
                         templates.pop(load_name)
                         template_file.write_text(json.dumps(templates, ensure_ascii=False, indent=2))
@@ -219,7 +220,7 @@ def _show_run_backtest():
 
             # 保存模板按钮
             save_name = st.text_input("保存为参数模板", placeholder="如: 趋势跟踪-激进",
-                                       key="bt_save_name", label_visibility="collapsed")
+                                       key="bt_save_name")
             if save_name and st.button("💾 保存模板", key="bt_save_template"):
                 templates[save_name] = params
                 template_file.write_text(json.dumps(templates, ensure_ascii=False, indent=2))

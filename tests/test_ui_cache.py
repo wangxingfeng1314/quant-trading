@@ -144,4 +144,27 @@ def test_get_dual_stack_server_address():
     assert 'address = "::"' in cfg_text
 
 
+def test_windows_schtasks_gbk_bytes_decode(monkeypatch):
+    """验证 Windows UTF-8 模式下读取中文 GBK schtasks 字节输出不会抛出 UnicodeDecodeError"""
+    from types import SimpleNamespace
+    import app.st_utils as st_utils
+
+    gbk_stdout = "主机名: PC\r\n下次运行时间: 2026/12/17 15:10:00\r\n状态: 就绪\r\n".encode("gbk")
+    gbk_stderr = b"\xb4\xed\xce\xf3: \xce\xde\xd0\xa7"  # 含 0xce 字节的 GBK 错误流
+
+    assert "下次运行时间" in st_utils._decode_subprocess_output(gbk_stdout)
+    assert len(st_utils._decode_subprocess_output(gbk_stderr)) > 0
+
+    monkeypatch.setattr(st_utils, "_is_windows", lambda: True)
+    monkeypatch.setattr("scheduler.service.read_heartbeat", lambda: None)
+    monkeypatch.setattr("scheduler.get_status", lambda: {"running": False, "jobs": []})
+    monkeypatch.setattr(
+        st_utils.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0, stdout=gbk_stdout, stderr=gbk_stderr),
+    )
+    cap = st_utils.get_scheduler_status_caption()
+    assert "下次运行时间" in cap and "15:10" in cap
+
+
 

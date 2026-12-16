@@ -1,6 +1,7 @@
 """消息推送模块 - Server酱 / PushPlus / 企业微信 / 钉钉 / 飞书 通知"""
 import json
 import logging
+import math
 import re
 import ipaddress
 from typing import List
@@ -9,7 +10,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from core.config import PROJECT_ROOT
+from core.config import PROJECT_ROOT, beijing_now
 from engine.commission import price_decimals, round_price, format_price
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,22 @@ _ALLOW_CUSTOM_HOST = os.getenv("WEBHOOK_ALLOW_CUSTOM_HOST", "false").lower() == 
 WECOM_WEBHOOK = _validate_webhook_config(os.getenv("WECOM_WEBHOOK", "").strip(), "wecom", _ALLOW_CUSTOM_HOST)
 DINGTALK_WEBHOOK = _validate_webhook_config(os.getenv("DINGTALK_WEBHOOK", "").strip(), "dingtalk", _ALLOW_CUSTOM_HOST)
 FEISHU_WEBHOOK = _validate_webhook_config(os.getenv("FEISHU_WEBHOOK", "").strip(), "feishu", _ALLOW_CUSTOM_HOST)
+
+
+def get_configured_push_channels() -> List[str]:
+    """返回当前已就绪的推送通道中文名列表（不暴露任何密钥/Token）。"""
+    channels: List[str] = []
+    if SERVER_CHAN_KEY:
+        channels.append("Server酱")
+    if PUSHPLUS_TOKEN:
+        channels.append("PushPlus")
+    if WECOM_WEBHOOK:
+        channels.append("企业微信")
+    if DINGTALK_WEBHOOK:
+        channels.append("钉钉")
+    if FEISHU_WEBHOOK:
+        channels.append("飞书")
+    return channels
 
 
 def send_notification(title: str, content: str, msg_type: str = "markdown") -> bool:
@@ -827,3 +844,78 @@ def notify_position_summary() -> bool:
     except Exception as e:
         logger.error(f"持仓日报推送失败: {type(e).__name__}: {e}")
         return False
+
+
+def notify_price_alerts(
+    triggered_groups: list[dict],
+    source_label: str = "盘中价位提醒",
+    val_map: dict = None,
+    wl_map: dict = None,
+    lessons: list = None,
+) -> bool:
+    """推送自选股/指数击球区价位提醒卡片（支持跨档合并、估值与策略联动）。"""
+    if not triggered_groups:
+        return False
+
+    val_map = val_map or {}
+    wl_map = wl_map or {}
+    today = beijing_now().strftime("%Y-%m-%d %H:%M")
+
+    has_gold = any(g["primary_alert"]["tier"] == "黄金击球区" for g in triggered_groups)
+    prefix = "🔥 黄金击球区命中 · " if has_gold else "🎯 击球区价位提醒 · "
+    title = f"{prefix}共 {len(triggered_groups)} 只标的达标 ({source_label})"
+
+    lines = [
+        f"## 🎯 自选股/指数价位提醒（{source_label}）",
+        f"**检测时间**: {today} | **命中标的**: {len(triggered_groups)} 只\n",
+        "| 标的 | 最新价 | 涨跌幅 | 命中档位 | 目标价 | 偏离 | 估值/适配策略 |",
+        "|------|--------|--------|----------|--------|------|---------------|",
+    ]
+
+    _INDEX_PRICE_CODES = {"000001.SH", "399001.SZ", "399006.SZ", "000300.SH", "000905.SH", "000688.SH"}
+
+    for grp in triggered_groups:
+        code = grp["ts_code"]
+        name = str(grp.get("name") or code).replace("|", "/")
+        primary = grp["primary_alert"]
+        curr_px = grp["current_price"]
+        pct = grp["pct_chg"]
+        dev = grp["deviation_pct"]
+        tier = primary["tier"]
+        target_px = primary["target_price"]
+        px_prefix = "" if code in _INDEX_PRICE_CODES else "¥"
+
+        tier_icon = "🔥" if "黄金" in tier else ("⚡" if "深度" in tier else "🎯")
+        extra_tiers = [s["tier"] for s in grp.get("shallower_alerts") or []]
+        tier_txt = f"{tier_icon} {tier}" + (f" (同步穿破{'/'.join(extra_tiers)})" if extra_tiers else "")
+
+        meta_parts = []
+        v = val_map.get(code)
+        if v:
+            pe_t = v.get("pe_ttm")
+            pe_p = v.get("pe_percentile")
+            try:
+                if (
+                    pe_t is not None and pe_p is not None
+                    and math.isfinite(float(pe_t)) and math.isfinite(float(pe_p))
+                ):
+                    meta_parts.append(f"PE {float(pe_t):.1f} ({float(pe_p):.0f}%分位)")
+            except (TypeError, ValueError):
+                pass
+        strat_tag = str(wl_map.get(code) or "").strip()
+        if strat_tag:
+            meta_parts.append(strat_tag)
+        meta_txt = " · ".join(meta_parts).replace("|", "/") if meta_parts else "-"
+
+        lines.append(
+            f"| {name} ({code}) | {format_price(curr_px, code, prefix=px_prefix)} | {pct:+.2f}% | "
+            f"{tier_txt} | {format_price(target_px, code, prefix=px_prefix)} | {dev:+.2f}% | {meta_txt} |"
+        )
+
+    if lessons:
+        first_lesson = str(lessons[0].get("content") or "").strip()
+        if first_lesson:
+            lines.append(f"\n> 📌 **交易纪律备忘**：{first_lesson}")
+
+    lines.append("\n---\n*提示：触价后请结合成交量与大盘风控决定分批建仓节奏。*")
+    return send_notification(title, "\n".join(lines))
