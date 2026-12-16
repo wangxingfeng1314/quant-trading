@@ -485,3 +485,108 @@ def test_linux_posix_scheduler_status_and_beijing_now(monkeypatch):
     monkeypatch.setattr(scheduler, "get_status", lambda: {"running": False, "jobs": []})
     cap = su.get_scheduler_status_caption()
     assert "调度服务未运行" in cap or "已禁用" in cap
+
+
+def test_run_update_refreshes_today_intraday_bar_after_close(monkeypatch, tmp_path):
+    """回归：盘中已写入今日未收盘快照时，增量更新自选股不得因 latest==today 而跳过收盘覆写。"""
+    from datetime import timedelta
+    from core.config import beijing_now
+    import scripts.init_data as init_data
+
+    storage = _use_temp_db(monkeypatch, tmp_path, filename="refresh_today.db")
+    today_ymd = beijing_now().strftime("%Y%m%d")
+    prev_ymd = (beijing_now() - timedelta(days=1)).strftime("%Y%m%d")
+
+    storage.save_stock_list(pd.DataFrame([{
+        "ts_code": "000708.SZ", "symbol": "000708", "name": "中信特钢",
+        "industry": "特钢", "market": "主板", "list_date": "19970326", "is_st": 0, "delist_date": "",
+    }]))
+    storage.add_to_watchlist("000708.SZ")
+    storage.save_daily(pd.DataFrame([
+        {"ts_code": "000708.SZ", "trade_date": prev_ymd, "open": 12.40, "high": 12.67, "low": 12.37, "close": 12.60, "volume": 22_000_000.0, "amount": 2.7e8, "pct_chg": 1.37},
+        {"ts_code": "000708.SZ", "trade_date": today_ymd, "open": 12.56, "high": 12.68, "low": 12.55, "close": 12.64, "volume": 5_725_500.0, "amount": 7.2e7, "pct_chg": 0.32},
+    ]))
+
+    monkeypatch.setattr("time.sleep", lambda *a: None)
+    monkeypatch.setattr(init_data, "update_all_indices", lambda *a, **kw: 0)
+    monkeypatch.setattr(init_data, "fetch_etf_list", lambda: pd.DataFrame())
+    monkeypatch.setattr(
+        init_data,
+        "fetch_instrument_daily",
+        lambda tc, s, e, **kw: pd.DataFrame([
+            {"ts_code": tc, "trade_date": prev_ymd, "open": 12.40, "high": 12.67, "low": 12.37, "close": 12.60, "volume": 22_000_000.0, "amount": 2.7e8, "pct_chg": 1.37},
+            {"ts_code": tc, "trade_date": today_ymd, "open": 12.56, "high": 12.68, "low": 12.55, "close": 12.61, "volume": 14_267_300.0, "amount": 1.8e8, "pct_chg": 0.08},
+        ]),
+    )
+
+    init_data.run_update(days=5, watchlist=True)
+    df_out = storage.get_daily("000708.SZ")
+    today_row = df_out[df_out["trade_date"] == today_ymd].iloc[0]
+    assert float(today_row["close"]) == 12.61
+    assert float(today_row["volume"]) == 14_267_300.0
+
+
+def test_check_split_anomaly_ignores_today_intraday_drift(monkeypatch, tmp_path):
+    """验证今日盘中价位与收盘价正常波动不会被误判为前复权基准迁移。"""
+    from datetime import timedelta
+    from core.config import beijing_now
+
+    storage = _use_temp_db(monkeypatch, tmp_path, filename="intraday_split_guard.db")
+    today_ymd = beijing_now().strftime("%Y%m%d")
+    prev_ymd = (beijing_now() - timedelta(days=1)).strftime("%Y%m%d")
+
+    storage.save_daily(pd.DataFrame([
+        {"ts_code": "000708.SZ", "trade_date": prev_ymd, "open": 12.50, "high": 12.70, "low": 12.40, "close": 12.60, "volume": 1e7, "amount": 1.2e8, "pct_chg": 0.5},
+        {"ts_code": "000708.SZ", "trade_date": today_ymd, "open": 12.60, "high": 12.80, "low": 12.50, "close": 12.64, "volume": 5e6, "amount": 6e7, "pct_chg": 0.32},
+    ]))
+    settled_df = pd.DataFrame([
+        {"ts_code": "000708.SZ", "trade_date": prev_ymd, "open": 12.50, "high": 12.70, "low": 12.40, "close": 12.60, "volume": 1e7, "amount": 1.2e8, "pct_chg": 0.5},
+        {"ts_code": "000708.SZ", "trade_date": today_ymd, "open": 12.60, "high": 12.80, "low": 11.95, "close": 12.00, "volume": 2e7, "amount": 2.4e8, "pct_chg": -4.76},
+    ])
+    assert storage.check_split_dividend_anomaly("000708.SZ", settled_df) is False
+
+
+def test_run_update_retries_when_today_fallback_returns_yesterday(monkeypatch, tmp_path):
+    """当库内已有今日盘中快照且首轮降级只抓到昨日数据时，lag_targets 必须触发重试补回今日终值。"""
+    from datetime import timedelta
+    from core.config import beijing_now
+    import scripts.init_data as init_data
+
+    storage = _use_temp_db(monkeypatch, tmp_path, filename="lag_today_fallback.db")
+    today_ymd = beijing_now().strftime("%Y%m%d")
+    prev_ymd = (beijing_now() - timedelta(days=1)).strftime("%Y%m%d")
+
+    storage.save_stock_list(pd.DataFrame([
+        {"ts_code": "000708.SZ", "symbol": "000708", "name": "中信特钢", "industry": "特钢", "market": "主板", "list_date": "19970326", "is_st": 0, "delist_date": ""},
+        {"ts_code": "600036.SH", "symbol": "600036", "name": "招商银行", "industry": "银行", "market": "主板", "list_date": "20020409", "is_st": 0, "delist_date": ""},
+    ]))
+    storage.add_to_watchlist("000708.SZ")
+    storage.add_to_watchlist("600036.SH")
+    storage.save_daily(pd.DataFrame([
+        {"ts_code": "000708.SZ", "trade_date": today_ymd, "open": 12.56, "high": 12.68, "low": 12.55, "close": 12.61, "volume": 1.4e7, "amount": 1.8e8, "pct_chg": 0.08},
+        {"ts_code": "600036.SH", "trade_date": today_ymd, "open": 42.30, "high": 42.49, "low": 42.20, "close": 42.36, "volume": 2.8e7, "amount": 1.2e9, "pct_chg": 0.14},
+    ]))
+
+    monkeypatch.setattr("time.sleep", lambda *a: None)
+    monkeypatch.setattr(init_data, "update_all_indices", lambda *a, **kw: 0)
+    monkeypatch.setattr(init_data, "fetch_etf_list", lambda: pd.DataFrame())
+    monkeypatch.setattr(init_data, "check_split_dividend_anomaly", lambda *a, **kw: False)
+    monkeypatch.setattr(init_data, "align_volume_unit", lambda tc, df: df)
+
+    calls = {"600036.SH": 0}
+
+    def _fake_fetch(tc, s, e, skip_tickflow=False):
+        if tc == "000708.SZ":
+            return pd.DataFrame([{"ts_code": tc, "trade_date": today_ymd, "open": 12.56, "high": 12.68, "low": 12.55, "close": 12.61, "volume": 1.4e7, "amount": 1.8e8, "pct_chg": 0.08}])
+        calls["600036.SH"] += 1
+        # 首轮与 skip_tickflow 均模拟只返回昨日；终轮恢复 TickFlow 返回今日收盘 42.11
+        if calls["600036.SH"] <= 2:
+            return pd.DataFrame([{"ts_code": tc, "trade_date": prev_ymd, "open": 42.1, "high": 42.5, "low": 42.0, "close": 42.30, "volume": 7.1e7, "amount": 3.0e9, "pct_chg": 0.1}])
+        return pd.DataFrame([{"ts_code": tc, "trade_date": today_ymd, "open": 42.3, "high": 42.49, "low": 42.09, "close": 42.11, "volume": 5.5e7, "amount": 2.3e9, "pct_chg": -0.45}])
+
+    monkeypatch.setattr(init_data, "fetch_instrument_daily", _fake_fetch)
+    init_data.run_update(days=5, watchlist=True)
+    df_cmb = storage.get_daily("600036.SH")
+    row_today = df_cmb[df_cmb["trade_date"] == today_ymd].iloc[0]
+    assert float(row_today["close"]) == 42.11
+    assert calls["600036.SH"] == 3

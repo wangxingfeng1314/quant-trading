@@ -131,7 +131,9 @@ def main():
     args = parser.parse_args()
 
     from datetime import datetime, timedelta
-    end_date = datetime.now().strftime("%Y%m%d")  # 结束日期统一为今天
+    from core.config import beijing_now
+    now_bj = beijing_now()
+    end_date = now_bj.strftime("%Y%m%d")  # 结束日期统一为北京时间今天
 
 
     # ================================================================
@@ -155,7 +157,7 @@ def main():
         logger.info(f"有数据的股票: {freshness['active_stocks']} 只")
 
         # 计算拉取区间的起始日期 = 今天 - 增量天数
-        start_dt = datetime.now() - timedelta(days=args.days)
+        start_dt = now_bj - timedelta(days=args.days)
         start_date = start_dt.strftime("%Y%m%d")
         logger.info(f"拉取范围: {start_date} ~ {end_date}")
 
@@ -218,14 +220,15 @@ def main():
                 _progress_callback(i, total, ts_code, name)
 
             latest = latest_map.get(ts_code, "")
-            # 若本地已有今天（或最新交易日）数据，则安全跳过，避免重复请求
-            if latest and latest >= end_date:
+            # 若本地已有比今天还晚的日期则跳过；
+            # 若恰好是今天(latest == end_date)，盘中抓的可能只是未收盘快照，自选股模式或 15:00 收盘后需重拉覆写终值
+            if latest and (latest > end_date or (latest == end_date and not (args.watchlist or now_bj.hour >= 15))):
                 updated_latest_map[ts_code] = latest
                 skip_count += 1
                 continue
 
             # 增量起始日期：覆盖最近14天或自本地最新断点起补齐（确保长期未更新的标的不被遗漏）
-            skip_threshold = (datetime.now() - timedelta(days=args.days or 14)).strftime("%Y%m%d")
+            skip_threshold = (now_bj - timedelta(days=args.days or 14)).strftime("%Y%m%d")
             if latest:
                 fetch_start = min(latest, skip_threshold)
             else:
@@ -264,7 +267,10 @@ def main():
                 else:
                     # 写入数据库（INSERT OR REPLACE，安全重复执行）
                     save_daily(df)
-                    updated_latest_map[ts_code] = max(str(latest or ""), str(df["trade_date"].max()))
+                    fetched_max = str(df["trade_date"].max())
+                    updated_latest_map[ts_code] = (
+                        fetched_max if latest == end_date else max(str(latest or ""), fetched_max)
+                    )
                 success_count += 1
 
                 # 每50只打印一次进度
@@ -296,8 +302,11 @@ def main():
                                     continue
                             else:
                                 save_daily(df_retry)
-                                updated_latest_map[ts_code] = max(
-                                    str(updated_latest_map.get(ts_code, "")), str(df_retry["trade_date"].max())
+                                fetched_max_r = str(df_retry["trade_date"].max())
+                                updated_latest_map[ts_code] = (
+                                    fetched_max_r
+                                    if latest == end_date
+                                    else max(str(updated_latest_map.get(ts_code, "")), fetched_max_r)
                                 )
                                 success_count += 1
                                 fail_count = max(0, fail_count - 1)
@@ -335,7 +344,7 @@ def main():
                     f"检测到 {len(lag_targets)} 只非空但日期滞后标的 (< {batch_latest}): "
                     f"{', '.join(f'{c}({d})' for c, _, d in lag_targets)}，切换备用数据源补拉..."
                 )
-                skip_thr = (datetime.now() - timedelta(days=args.days or 14)).strftime("%Y%m%d")
+                skip_thr = (now_bj - timedelta(days=args.days or 14)).strftime("%Y%m%d")
                 for tc, nm, cur_dt_s in lag_targets:
                     f_start = min(cur_dt_s, skip_thr)
                     try:

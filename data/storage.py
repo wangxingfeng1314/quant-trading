@@ -1177,10 +1177,13 @@ def check_split_dividend_anomaly(ts_code: str, new_df: pd.DataFrame) -> bool:
     if hist.empty:
         return False
 
-    # ---- 证据 1：重叠交易日的同日收盘价 ----
+    # ---- 证据 1：重叠交易日的同日收盘价（排除今日盘中未定格快照与收盘价的自然变动） ----
+    from core.config import beijing_now
+    today_ymd = beijing_now().strftime("%Y%m%d")
     overlap = new.merge(hist, on="trade_date", suffixes=("_new", "_db"))
-    if not overlap.empty:
-        dev = (overlap["close_new"] / overlap["close_db"] - 1.0).abs()
+    overlap_settled = overlap[overlap["trade_date"] != today_ymd]
+    if not overlap_settled.empty:
+        dev = (overlap_settled["close_new"] / overlap_settled["close_db"] - 1.0).abs()
         if float(dev.max()) > ANOMALY_OVERLAP_TOL:
             logger.warning(
                 f"[{ts_code}] 检测到前复权基准迁移：重叠交易日同日收盘价差异 "

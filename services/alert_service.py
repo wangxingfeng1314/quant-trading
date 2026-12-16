@@ -209,7 +209,7 @@ def _sync_stock_history_if_needed(ts_code: str, end_date: str) -> tuple[bool, in
     """确保指定个股/ETF在本地 daily_price 中拥有齐全且最新历史行情。"""
     latest = _storage.get_latest_date(ts_code)
     existing_df = _storage.get_daily(ts_code)
-    if latest and latest >= end_date and len(existing_df) >= 60:
+    if latest and (latest > end_date or (latest == end_date and beijing_now().hour < 15)) and len(existing_df) >= 60:
         return True, len(existing_df)
 
     start_fetch = DATA_START_DATE if existing_df.empty else latest
