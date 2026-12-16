@@ -17,10 +17,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.13.0-blue" alt="version" />
+  <img src="https://img.shields.io/badge/version-v0.15.0-blue" alt="version" />
   <img src="https://img.shields.io/badge/python-3.11-green" alt="python" />
   <img src="https://img.shields.io/badge/docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white" alt="docker" />
-  <img src="https://img.shields.io/badge/tests-379%20passed-brightgreen" alt="tests" />
+  <img src="https://img.shields.io/badge/tests-402%20passed-brightgreen" alt="tests" />
   <img src="https://img.shields.io/badge/streamlit-1.58-red" alt="streamlit" />
 </p>
 
@@ -116,17 +116,19 @@ py run.py
 ### ⏰ 每日推荐工作流
 
 ```
-15:10 定时任务自动更新数据
+盘中每 5 分钟自动轻巡检（09:30~11:32, 13:00~15:05 北京时间）→ 触发击球区即时推送
   ↓
-🏠 首页看板 → 看大盘 + 数据健康度 + 自选股快照
+15:10 定时任务自动更新收盘数据 + 估值/推荐校准 + 盘后价位兜底检查
   ↓
-📡 信号中心 → 扫描今日信号
+🏠 首页看板 → 看双指数大盘 + 击球区高亮横幅 + 数据健康度 + 自选股快照
+  ↓
+📡 信号中心 → 扫描今日信号 & 导出券商委托单
   ↓
 🔍 选股筛选 → 找符合形态标的
   ↓
-🔬 回测中心 → 验证策略参数（支持并行网格搜索）
+🔬 回测中心 → 验证策略参数（支持并行网格搜索 & 双舱位核心-卫星回测）
   ↓
-💼 持仓管理 → 一键跟单
+💼 持仓管理 → 击球区盯盘 / 一键跟单 / 核心-卫星仓位配置
 ```
 
 ---
@@ -151,9 +153,9 @@ py run.py
 ## 📖 功能页面
 
 ### 🏠 首页看板
-一屏掌握全局：大盘指数（上证/深证/创业板）、**数据健康监控面板**（含数据库完整性检查）、自选股快照（趋势/RSI/MA20）、今日信号排行、涨跌幅榜。
+一屏掌握全局：双指数大盘概况（上证/沪深300/深证/创业板）、**击球区联动高亮横幅**、**数据与估值健康度告警面板**（含数据库完整性检查）、自选股快照（趋势/RSI/MA20/PE分位）、今日信号排行、涨跌幅榜及每日复盘报告。
 
-> **数据健康面板**：5 个指标卡片 + 数据源状态 + 自选股健康度明细 + 一键更新 + 导出健康报告 + 数据库完整性检查。
+> **数据健康面板**：指标卡片 + 数据源状态 + 自选股/轮动ETF健康度明细 + 一键补采 + 导出健康报告 + 数据库完整性检查。
 
 ### 📈 数据浏览
 搜索股票/ETF → 选日期范围 → 勾选指标 → 看K线 + 顶部指标卡片。
@@ -213,13 +215,15 @@ py run.py
 
 > 💼 **实盘批量委托单生成器 (Broker-Ready Order Sheet)**：信号扫描后自动按照可用资金与单票上限折算整百股，卖出信号智能联动模拟持仓实际持股数量，支持加折价委托与硬止损价设置，一键导出通用券商 CSV 与通达信/同花顺批量委托 TXT。
 
-### 💼 持仓管理（3个Tab）
+### 💼 持仓管理（5个Tab）
 
 | Tab | 功能 |
 |:----|:------|
-| ① **自选股** | 添加/批量移除（表单级封装，彻底杜绝操作跳顶） + 规范复合“股票”展示列 + 自动下载数据 + 自动扫信号 + 分组管理 |
-| ② **模拟持仓** | 手动记录持仓 + 自动算盈亏（**持久化到 SQLite，刷新不丢**） + 规范统一列结构 |
-| ③ **信号自动跟单 ⭐** | 一键跟入/跟出信号到持仓 + K线买卖点标注 |
+| ① **⭐ 自选股** | 添加/批量移除（表单级封装防跳顶） + 分组管理 + 一键导入 ETF 轮动池 + AI 策略匹配重估 |
+| ② **🎯 击球区提醒** | Excel 三表一键导入（「目标价」普通/深度/黄金击球区 + 「备货区」 + 「投资教训」） + 盘中每 5 分钟轻量盯盘 + 手动规则管理/测试推送 + 交易纪律备忘 |
+| ③ **📈 模拟持仓** | 买入/分批平仓记账（持久化到 SQLite） + ATR 动态止损/移动止盈雷达 + 实盘交易复盘归因账本 |
+| ④ **📡 信号跟单** | 一键跟入/跟出信号到持仓（对齐 ATR 风险平价与双指数熊市半仓） + K线买卖点标注 |
+| ⑤ **🧱 核心-卫星估值** | 基本面估值快照（PE-TTM/3年分位/PB/股息率） + 70% 核心底仓 / 30% 卫星趋势仓位与整手建议规划 |
 
 ### 📚 策略百科
 策略说明 + 参数详情 + 历史回测排行榜。
@@ -300,10 +304,12 @@ STAMP_TAX_RATE=0.0005        # 印花税万5
 DEFAULT_CAPITAL=100000       # 默认资金10万
 DATA_START_DATE=20210701     # 数据起始日期
 
-# 定时调度
+# 定时调度与盘中价位提醒
 SCHEDULER_ENABLED=true
 SCHEDULER_HOUR=15
 SCHEDULER_MINUTE=10
+PRICE_ALERT_INTERVAL_MINUTES=5       # 盘中击球区盯盘轮询间隔（分钟）
+PRICE_ALERT_DEFAULT_COOLDOWN_DAYS=3  # 同一档位触价冷却天数（日历日）
 
 # 安全
 APP_AUTH_ENABLED=false       # 启用登录认证（true/false）
@@ -400,7 +406,7 @@ print(report.summary())
 | 🤖 钉钉机器人 | `DINGTALK_WEBHOOK` + `DINGTALK_SECRET` | .env |
 | ✈️ 飞书机器人 | `FEISHU_WEBHOOK` | .env |
 
-推送内容：信号日报（TOP5买入/卖出）、回测结果通知、**每日持仓盈亏日报**。
+推送内容：信号日报（TOP5买入/卖出）、回测结果通知、**每日持仓盈亏日报**、**盘中击球区价位提醒卡片**（自动同标的多档合并高亮、联动 PE 分位与适配策略及交易纪律备忘）。
 
 ### 数据源 & API 限速
 - **Tushare**：令牌桶算法限速（`_TokenBucket`），支持突发请求，长期平均速率稳定
@@ -411,14 +417,14 @@ print(report.summary())
 
 ## 🧪 测试与CI/CD
 
-### 单元测试（297个全部通过）
+### 单元测试（402个全部通过）
 
 ```bash
 # 运行全部测试
-py -m pytest tests/ -v
+py -m pytest tests/ -q
 
-# 运行单个文件
-py -m pytest tests/test_tier_optimizations.py -v
+# 运行指定测试文件
+py -m pytest tests/test_v0150_price_alerts_excel_import_and_intraday_scheduler.py -v
 ```
 
 | 测试文件 | 测试数 | 覆盖内容 |
@@ -428,27 +434,22 @@ py -m pytest tests/test_tier_optimizations.py -v
 | `test_portfolio.py` | 13 | 买入/卖出/权益计算/除权分红/T+1跨日结转/绩效指标 |
 | `test_backtester.py` | 7 | 回测主循环/next_open撮合/持仓上限/零拷贝/网格搜索 |
 | `test_backtester_integration.py` | 5 | 真实 cleaner+indicators 集成测试 |
-| `test_storage.py` | 24 | SQLite 7张表 CRUD 全覆盖与 WAL 事务 |
+| `test_storage.py` | 24 | SQLite 表 CRUD 全覆盖与 WAL 事务 |
 | `test_schema_alignment.py` | 11 | 模型-数据库表结构对齐验证 |
-| `test_strategies_coverage.py` | 52 | 17 个量化策略完整信号生成与边界条件全覆盖 |
+| `test_strategies_coverage.py` | 52 | 策略信号生成与边界条件全覆盖 |
 | `test_tier_optimizations.py` | 29 | Tier 1/2/3 优化（零拷贝/除权断层/快照/时序突破/对象布尔） |
 | `test_expert_optimizations.py` | 6 | 专家级风控与连接池并发测试 |
 | `test_p0_p1_p2.py` | 8 | P0~P2 级历史缺陷回归与防护验证 |
-| `test_ui_cache.py` | 7 | Streamlit 缓存机制与 UI 状态一致性 |
+| `test_ui_cache.py` | 8 | Streamlit 缓存机制、HTML 表格与静态 MIME 类型校验 |
 | `test_p0_correctness_fixes.py` | 14 | P0 正确性回归（停牌市值结转/保本阈值/收益基准/基准日期对齐/Beta ddof） |
 | `test_bar_view.py` | 14 | 列式视图与 DataFrame 接口等价性（切片/负索引/NaN/回退路径） |
 | `test_validation.py` | 18 | 样本外验证（折切分无穿越/收益复利一致/参数稳定性/蒙特卡洛双口径） |
 | `test_p1_correctness_fixes.py` | 29 | P0/P1 正确性回归（断层判定/安全全量替换/成交量单位/涨跌停舍入与封板/ATR 无未来函数/风控克隆/撮合规则透传） |
+| `test_v0150_price_alerts_excel_import_and_intraday_scheduler.py` | 14 | Excel 导入入自选/三档击球区/冷却与节假日过滤/腾讯盘口/Linux 时区与调度闭环 |
 
 ### CI/CD
 
-项目已配置 GitHub Actions（`.github/workflows/ci.yml`），每次 push/PR 自动：
-
-```
-✅ 语法检查（py_compile 全量扫描 50+ 文件）
-✅ pytest 全部 297 个测试
-✅ 关键模块 import 一致性验证
-```
+项目已配置 GitHub Actions（`.github/workflows/ci.yml`），每次 push/PR 自动执行 `ruff` 语法检查（F821/E9 等）与全部 `33` 个测试模块的 `402` 项测试。
 
 ---
 
@@ -462,6 +463,7 @@ py -m pytest tests/test_tier_optimizations.py -v
 | streamlit | 1.58.0 | Web UI 框架 |
 | pandas | 3.0.3 | 数据处理 |
 | numpy | 2.2.4 | 数值计算 |
+| openpyxl | 3.1.5 | Excel 目标价工作簿解析导入 |
 | plotly | 6.8.0 | 交互图表 |
 
 ### 数据源
@@ -516,15 +518,19 @@ quant-trading/
 │   ├── commission.py         # A股费用模型（佣金/印花税/过户费/零量防护）
 │   └── scanner.py            # 信号扫描器（并行扫描 + 缓存，支持股票+ETF）
 ├── services/                 # 服务层（解耦 UI 与数据访问）
-│   ├── data_service.py       # 数据查询/更新服务（断层检测 + 安全全量替换 + 单位对齐）
+│   ├── alert_service.py      # 击球区三档价位提醒、Excel 导入与盘中巡检服务
 │   ├── backtest_service.py   # 回测/网格搜索/对比服务
-│   ├── signal_service.py     # 信号扫描/仲裁/通知服务
-│   └── validators.py         # 输入校验（股票代码/日期/资金）
-├── strategies/               # 4 个精选核心策略（短线/中长线/震荡/综合，自动发现注册）
-├── scripts/                  # 运维脚本（init_data 断层保护 / ETF 列表同步 / 成交量单位修复）
-├── scheduler/                # APScheduler 定时调度（更新→扫描→推送闭环）
+│   ├── data_service.py       # 数据查询/更新服务（断层检测 + 安全全量替换 + 单位对齐）
+│   ├── position_service.py   # 持仓诊断与交易归因账本服务
+│   ├── signal_service.py     # 信号扫描/仲裁/数据健康检查服务
+│   ├── strategy_recommender.py # 零前视样本外策略适配推荐引擎
+│   ├── validators.py         # 输入校验（股票代码/日期/资金）
+│   └── valuation_service.py  # 估值快照抓取与核心-卫星 70/30 配置规划服务
+├── strategies/               # 4大风格核心策略 + 多资产ETF动量轮动（自动发现注册）
+├── scripts/                  # 运维脚本（init_data / docker_launcher / 计划任务脚本）
+├── scheduler/                # APScheduler 定时调度（15:10 更新闭环 + 盘中5分钟价位巡检 + 独立心跳服务）
 ├── notifier/                 # 消息推送（5通道：Server酱/PushPlus/企微/钉钉/飞书）
-├── tests/                    # 297 个单元与回归测试（19个测试模块 100% 通过）
+├── tests/                    # 402 个单元与回归测试（33个测试模块全部通过）
 ├── .github/workflows/        # CI/CD
 ├── CHANGELOG.md              # 更新日志
 └── requirements.txt          # 版本锁定
@@ -573,6 +579,14 @@ class MyStrategy(BaseStrategy):
 ## 📜 Changelog
 
 详见 [CHANGELOG.md](./CHANGELOG.md)
+
+### v0.15.0 关键更新（2026-12-16）
+
+- 🎯 **三档击球区与盘中 5 分钟价位提醒闭环** — 数据库 v9 迁移新增 `price_alert` / `investment_note` 表；新增 `services/alert_service.py` 与持仓页「🎯 击球区提醒」工作台，支持「普通 / 深度 / 黄金」三档监测及「止盈警戒」，跨档同日自动合并推送并联动 PE 分位、适配策略与交易纪律备忘，支持 `cooldown` 冷却天数与 `once` 单次暂停，首页顶部同步展示击球区高亮横幅。
+- 📥 **Excel 目标价工作簿一键导入** — 解析「目标价 / 备货区 / 投资教训」，精准区分上证指数(`000001.SH`)与平安银行(`000001.SZ`)，指数只建规则不入个股自选，相关个股自动加入自选并按前复权保护拉齐历史行情、估值与策略标签。
+- ⏱️ **盘中轻量巡检与跨平台加固** — `run.py` 内嵌启动 APScheduler，新增交易日盘中每 5 分钟腾讯轻量盘口抓价（含瞬时断连重试、法定节假日陈旧盘口过滤、`15:10` 收盘兜底与 `INFO` 日志）；新增 `beijing_now()` 保证裸机 UTC Linux 主机按北京时间运行，修复 Windows `schtasks` GBK 输出 `UnicodeDecodeError`，补齐 `openpyxl==3.1.5`。
+- 🎨 **全站 UI / 样式深度优化** — 消除 `st.iframe` 引起的 `MutationObserver` 报错、修复顶部顶栏模糊遮挡 `h1` 标题、统一指标卡等高、表格与按钮防折行、K线图例与标题分离、模拟持仓买入日期框扩容并移除自选股重复的 K线快览。
+- 🧪 **402 项测试全量通过** — 33 个测试模块 100% 通过，`ruff` 零问题，7 个页面 `AppTest` 渲染验证通过。
 
 ### v0.4.6 关键更新（2026-11-12）
 
@@ -657,5 +671,5 @@ class MyStrategy(BaseStrategy):
 ---
 
 <p align="center">
-  Made with ❤️ for A股量化 | v0.4.6
+  Made with ❤️ for A股量化 | v0.15.0
 </p>

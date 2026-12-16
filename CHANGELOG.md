@@ -1,5 +1,31 @@
 # Changelog
 
+## [v0.15.0] - 2026-12-16
+
+### 🎯 自选股/指数三档击球区提醒、Excel 导入、全站样式精修与 Linux 跨平台加固
+
+1. **三档击球区监测与盘中 5 分钟自动巡检 (`services/alert_service.py`, `data/fetcher.py`, `data/storage.py`, `scheduler/__init__.py`, `notifier/push.py`, `run.py`)**
+   - 数据库 `v9` 迁移新增 `price_alert` 与 `investment_note` 表，完整支持规则幂等覆盖、启停、重置冷却、单次触发自动暂停及备忘录管理。
+   - `data/fetcher.py` 新增腾讯 `qt.gtimg.cn` 轻量批量盘口抓取 `fetch_realtime_quotes()`（含 1 次瞬时断连重试），支持个股、ETF（3 位小数）与大盘指数，不写本地日线库。
+   - `services/alert_service.py` 支持上传解析 Excel（「目标价 / 备货区 / 投资教训」），自动区分 `上证指数 (000001.SH)` 与 `平安银行 (000001.SZ)`，将相关个股自动加入自选、校验除权跳变并拉齐历史行情与估值；支持同日多档穿破合并推送（优先高亮深档位）、冷却期内浅档不遮蔽深档新命中、法定节假日陈旧盘口过滤及交易纪律附注。
+   - `run.py` 启动时自动拉起内嵌调度器并挂载 `IntervalTrigger(minutes=5)` 盘中轮询任务（`09:30~11:32`, `13:00~15:05`），`scan_and_notify()` 收盘后新增击球区日线兜底检查。
+
+2. **前端工作台与全站 UI / CSS 深度修复 (`app/portfolio.py`, `app/dashboard.py`, `app/theme.py`, `app/st_utils.py`, `app/data_viewer.py`, `app/backtest.py`, `app/signal.py`)**
+   - 持仓管理扩充至 5 个 Tab，新增 `🎯 击球区提醒` 工作台（含 Excel 上传、30 秒展示盘口缓存、手动规则增删启停、连通测试与立即推送）；首页顶部新增击球区高亮横幅并修复指数指标卡全宽展示与 `¥` 误显。
+   - 修复 `stHeader` 毛玻璃遮挡各页 `h1` 标题、移除 `st.iframe` 导致的 `MutationObserver` 报错、统一 `[data-testid="stMetric"]` 卡片高度、`quant-table-wrap` 与按钮防折行、拆分模拟持仓日期输入防止年份截断、K线图例与标题间距分离，并移除自选股 Tab 下与数据浏览重复的「K线快览」。
+   - 修复自选股增删与分组修改后即时清理 `st.cache_data` 缓存，及「导入ETF轮动池」接入 `check_split_dividend_anomaly()` 前复权跳变保护。
+
+3. **Linux / Docker 跨平台与依赖加固 (`core/config.py`, `requirements.txt`, `scheduler/service.py`, `.env.example`)**
+   - `core/config.py` 新增共享 `beijing_now()`（`ZoneInfo("Asia/Shanghai")` + UTC+8 兜底），解决裸机 UTC Linux 主机盘中时段与交易日判断漂移问题；修复 Windows `schtasks` GBK 字节流解码 `UnicodeDecodeError`。
+   - `requirements.txt` 补齐锁定 `openpyxl==3.1.5`，`.env.example` 补充 `PRICE_ALERT_INTERVAL_MINUTES` 与 `PRICE_ALERT_DEFAULT_COOLDOWN_DAYS`，`scheduler/service.py` 心跳优先取 `daily_data_update` 下次执行时间。
+
+## [v0.14.0] - 2026-12-09
+
+### 🚀 复合动量轮动迟滞、零开销近因推荐、40/60 双舱与信号估值校验
+
+- 动量轮动采用 `20/60` 日复合打分与排名迟滞阈值，减少高频换手磨损。
+- 策略推荐引入近因加权与快速样本外评估；双舱位默认调整为 `40/60` 股债/ETF 权重；信号验证与估值服务补充隐含 ROE 估算（`PB / PE_TTM`）。
+
 ## [v0.13.0] - 2026-11-26
 
 ### 🛡️ 轮动资产防误删保护、侧边栏全局提速与收口完善
