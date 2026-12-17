@@ -16,7 +16,7 @@ from app.st_utils import (
     cached_instrument_list, format_strategy_cn, format_direction_cn,
 )
 from data.indicators import apply_indicators
-from core.config import DB_PATH, PROJECT_ROOT, TUSHARE_TOKEN, TICKFLOW_API_KEY
+from core.config import DB_PATH, PROJECT_ROOT, TUSHARE_TOKEN, TICKFLOW_API_KEY, beijing_now
 from engine.commission import format_price
 
 
@@ -50,7 +50,7 @@ def show():
     freshness = cached_check_data_freshness()
     latest_date = freshness.get("latest_date", "")
     if latest_date:
-        today = datetime.now().strftime("%Y%m%d")
+        today = beijing_now().strftime("%Y%m%d")
         days_diff = 0
         try:
             d1 = datetime.strptime(latest_date, "%Y%m%d")
@@ -251,8 +251,9 @@ def _fetch_index_realtime(index_code: str) -> pd.DataFrame:
     """
     try:
         from data.fetcher import fetch_index_daily
-        end_dt = datetime.now().strftime("%Y%m%d")
-        start_dt = (datetime.now() - timedelta(days=60)).strftime("%Y%m%d")
+        now_bj = beijing_now()
+        end_dt = now_bj.strftime("%Y%m%d")
+        start_dt = (now_bj - timedelta(days=60)).strftime("%Y%m%d")
         df = fetch_index_daily(index_code, start_date=start_dt, end_date=end_dt)
         if df is None or df.empty:
             return pd.DataFrame()
@@ -277,7 +278,7 @@ def _show_system_status():
     idx_latest = get_index_latest_date()
 
     # 数据新鲜度判定
-    today = datetime.now().strftime("%Y%m%d")
+    today = beijing_now().strftime("%Y%m%d")
     days_diff = 999
     if latest_date:
         try:
@@ -343,7 +344,7 @@ def _show_system_status():
     # ---------- 第三行：自选股数据健康度明细 ----------
     if not watchlist.empty:
         st.markdown("**📅 自选股数据健康度明细**")
-        today_str = datetime.now().strftime("%Y%m%d")
+        today_str = beijing_now().strftime("%Y%m%d")
         health_stock_df = cached_instrument_list()
         health_name_map = dict(zip(health_stock_df["ts_code"], health_stock_df["name"])) if not health_stock_df.empty else {}
         health_rows = []
@@ -426,7 +427,7 @@ def _show_system_status():
     with col_c:
         import json
         report = {
-            "时间": datetime.now().isoformat(),
+            "时间": beijing_now().isoformat(),
             "数据最新日期": latest_date,
             "数据状态": fresh_label,
             "有数据股票": stocks_with_data_count,
@@ -530,7 +531,7 @@ def _show_watchlist_snapshot():
 
 def _show_today_signals():
     """今日信号"""
-    today = datetime.now().strftime("%Y%m%d")
+    today = beijing_now().strftime("%Y%m%d")
     signals = get_signals(trade_date=today, limit=20)
 
     if signals.empty:
@@ -616,8 +617,9 @@ def _show_hot_stocks():
 
 def _render_daily_report():
     """渲染每日复盘报告（自选股表现 + 今日信号 + 数据库状态）"""
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    today_date = datetime.now().strftime("%Y%m%d")
+    now_bj = beijing_now()
+    today_str = now_bj.strftime("%Y-%m-%d")
+    today_date = now_bj.strftime("%Y%m%d")
     watchlist = get_watchlist()
     stock_df = cached_instrument_list()
     name_map = dict(zip(stock_df["ts_code"], stock_df["name"])) if stock_df is not None and not stock_df.empty else {}

@@ -1,4 +1,11 @@
 """Streamlit 主入口"""
+import sys
+from pathlib import Path
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 import streamlit as st
 import app  # noqa: F401
 import traceback
@@ -24,7 +31,7 @@ import time
 import logging
 from core.config import (
     APP_AUTH_ENABLED, APP_AUTH_PASSWORD, APP_AUTH_PASSWORD_HASH,
-    APP_AUTH_SESSION_TTL, APP_AUTH_MAX_FAILS,
+    APP_AUTH_SESSION_TTL, APP_AUTH_MAX_FAILS, beijing_now,
 )
 
 _auth_logger = logging.getLogger(__name__)
@@ -301,7 +308,7 @@ if st.sidebar.button("🔄 更新自选股数据", type="primary", width="stretc
                 clear_backtester_cache()
                 progress_bar.empty()
                 status_text.empty()
-                st.sidebar.success(f"✅ 数据更新完成 ({datetime.now().strftime('%H:%M')})")
+                st.sidebar.success(f"✅ 数据更新完成 ({beijing_now().strftime('%H:%M')})")
                 st.rerun()
     except Exception as e:
         progress_bar.empty()
@@ -317,7 +324,7 @@ backup_dir = DB_PATH.parent / "backups"
 backup_dir.mkdir(exist_ok=True)
 
 if st.sidebar.button("💾 备份数据库", width="stretch"):
-    backup_name = f"quant_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+    backup_name = f"quant_{beijing_now().strftime('%Y%m%d_%H%M%S')}.db"
     backup_path = backup_dir / backup_name
     try:
         backup_database(backup_path)

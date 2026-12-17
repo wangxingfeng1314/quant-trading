@@ -305,7 +305,7 @@ def main():
                                 fetched_max_r = str(df_retry["trade_date"].max())
                                 updated_latest_map[ts_code] = (
                                     fetched_max_r
-                                    if latest == end_date
+                                    if latest_map.get(ts_code, "") == end_date
                                     else max(str(updated_latest_map.get(ts_code, "")), fetched_max_r)
                                 )
                                 success_count += 1

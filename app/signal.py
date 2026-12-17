@@ -669,13 +669,20 @@ def _show_history():
 
     # 格式化显示
     if not signals_df.empty:
+        from engine.commission import format_price
+
         stock_df = cached_instrument_list()
         name_map = dict(zip(stock_df["ts_code"], stock_df["name"])) if not stock_df.empty else {}
+        raw_codes = signals_df["ts_code"].tolist()
         display_df = signals_df[["trade_date", "ts_code", "strategy",
                                   "direction", "score", "price_ref", "reason"]].copy()
         display_df["ts_code"] = display_df["ts_code"].apply(lambda c: format_stock_cn(c, name_map))
         display_df["strategy"] = display_df["strategy"].apply(format_strategy_cn)
         display_df["direction"] = display_df["direction"].apply(format_direction_cn)
+        display_df["price_ref"] = [
+            format_price(px, c) if pd.notna(px) and float(px) > 0 else "-"
+            for px, c in zip(signals_df["price_ref"], raw_codes, strict=False)
+        ]
         display_df = display_df.rename(columns={
             "trade_date": "日期", "ts_code": "股票", "strategy": "策略",
             "direction": "方向", "score": "评分", "price_ref": "参考价", "reason": "原因",

@@ -210,7 +210,7 @@ def update_data_job():
     _active_job_started_at = time.monotonic()
     logger.info("=" * 50)
     logger.info("定时任务触发：开始增量更新数据...")
-    logger.info(f"执行时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    logger.info(f"执行时间: {beijing_now().strftime('%Y-%m-%d %H:%M:%S')}")
 
     try:
         # 延迟导入，避免循环依赖

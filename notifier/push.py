@@ -370,7 +370,7 @@ def _send_feishu(title: str, content: str) -> bool:
                         "elements": [
                             {
                                 "tag": "plain_text",
-                                "content": f"A股量化交易系统 · {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+                                "content": f"A股量化交易系统 · {beijing_now().strftime('%Y-%m-%d %H:%M')}",
                             }
                         ],
                     },
@@ -501,7 +501,7 @@ def notify_signals(signals, strategy_names: list = None, min_buy_score: float = 
     buy_count = sum(1 for s in signals if s.direction == "BUY")
     sell_count = sum(1 for s in signals if s.direction == "SELL")
     strategy_str = ", ".join(strategy_names) if strategy_names else "所有策略"
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = beijing_now().strftime("%Y-%m-%d")
 
     # 延迟导入，避免循环依赖；查询标的中文名称
     from data.storage import get_instrument_name
@@ -777,7 +777,7 @@ def notify_position_summary() -> bool:
             get_instrument_name_fn=get_instrument_name,
         )
 
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = beijing_now().strftime("%Y-%m-%d")
         total_cost = report["total_cost"]
         total_market = report["total_market"]
         total_pnl = report["total_pnl"]

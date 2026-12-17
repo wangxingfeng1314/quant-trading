@@ -699,12 +699,14 @@ def build_alert_status_rows(
         pe_txt = f"{float(pe_pct):.0f}%" if (pe_pct is not None and pd.notna(pe_pct)) else "-"
         strat_tag = str(wl_map.get(code) or "").strip() or ("大盘指数" if _is_index_code(code) else "-")
 
+        from engine.commission import format_price
+
         row_dict = {
             "_sort_pri": sort_pri,
             "_nearest_abs": abs(nearest_dist) if nearest_dist is not None else 999.0,
             "代码": code,
             "名称": name,
-            "最新价": f"{curr_px:.3f}" if (curr_px is not None and code.startswith(("51", "15"))) else (f"{curr_px:.2f}" if curr_px is not None else "-"),
+            "最新价": format_price(curr_px, code, prefix="") if curr_px is not None else "-",
             "今日涨跌": f"{pct_chg:+.2f}%" if pct_chg is not None else "-",
             "普通击球区": f"{tier_px['普通击球区']:g}" if "普通击球区" in tier_px else "-",
             "深度击球区": f"{tier_px['深度击球区']:g}" if "深度击球区" in tier_px else "-",

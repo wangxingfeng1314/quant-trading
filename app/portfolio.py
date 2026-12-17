@@ -809,7 +809,17 @@ def _show_allocation_and_valuation():
 
     if plan["rows"]:
         df_plan = pd.DataFrame(plan["rows"])
-        chinese_dataframe(df_plan, height=440)
+        df_plan_display = df_plan.copy()
+        codes_list = df_plan_display["代码"].tolist()
+        df_plan_display["现价"] = [
+            format_price(px, code) if isinstance(px, (int, float)) and px > 0 else "-"
+            for px, code in zip(df_plan_display["现价"], codes_list, strict=False)
+        ]
+        df_plan_display["ATR止损价"] = [
+            format_price(sp, code) if isinstance(sp, (int, float)) and sp > 0 else "-"
+            for sp, code in zip(df_plan_display["ATR止损价"], codes_list, strict=False)
+        ]
+        chinese_dataframe(df_plan_display, height=440)
         csv_plan = df_plan.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             "📥 导出核心-卫星配置方案 CSV",

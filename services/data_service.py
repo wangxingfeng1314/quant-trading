@@ -1,7 +1,9 @@
 """数据服务 - 封装数据更新、查询、维护逻辑"""
 import logging
-from datetime import datetime
+from datetime import timedelta
 from typing import Optional
+
+from core.config import beijing_now
 
 from data.storage import (
     get_daily, get_stock_list, get_etf_list, get_instrument_list,
@@ -30,11 +32,10 @@ def resync_full_history(ts_code: str, end_date: str = "") -> bool:
     全量起点取库中该标的的最早交易日，而不是固定回溯 730 天 —— 后者会永久
     丢掉更早的历史（例如库里存着 2015 年起的数据时）。
     """
-    end = end_date or datetime.now().strftime("%Y%m%d")
+    end = end_date or beijing_now().strftime("%Y%m%d")
     earliest = get_earliest_date(ts_code)
     if not earliest:
-        from datetime import timedelta
-        earliest = (datetime.now() - timedelta(days=730)).strftime("%Y%m%d")
+        earliest = (beijing_now() - timedelta(days=730)).strftime("%Y%m%d")
 
     try:
         full_df = fetch_instrument_daily(ts_code, start_date=earliest, end_date=end)
@@ -120,14 +121,13 @@ class DataService:
         """
         validate_stock_code(ts_code)
         try:
-            from datetime import timedelta
             from data.fetcher import fetch_instrument_daily
             latest = get_latest_date(ts_code)
-            end_date = datetime.now().strftime("%Y%m%d")
+            end_date = beijing_now().strftime("%Y%m%d")
             if latest:
                 start_date = latest
             else:
-                start_date = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
+                start_date = (beijing_now() - timedelta(days=days)).strftime("%Y%m%d")
 
             df = fetch_instrument_daily(ts_code, start_date=start_date, end_date=end_date)
             if df is not None and not df.empty:

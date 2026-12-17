@@ -25,6 +25,7 @@ from data.storage import (
 )
 from data.indicators import apply_indicators
 from core.config import DEFAULT_CAPITAL
+from engine.commission import format_price
 
 
 def _render_backtest_options(prefix: str) -> dict:
@@ -2173,7 +2174,7 @@ def _display_result(result, benchmark_curve=None):
                 "方向": format_direction_cn(t.direction),
                 "入场策略": format_strategy_cn(entry_s) if entry_s else "-",
                 "出场来源": (format_strategy_cn(exit_s) if exit_s else "-") if t.direction == "SELL" else "",
-                "价格": f"{t.price:.2f}",
+                "价格": format_price(t.price, t.ts_code, prefix=""),
                 "数量": t.volume,
                 "佣金": f"{t.commission:.2f}",
                 "印花税": f"{t.tax:.2f}",
