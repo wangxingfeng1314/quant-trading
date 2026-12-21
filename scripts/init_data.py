@@ -76,38 +76,262 @@ def set_progress_callback(callback):
 
 
 def run_update(days: int = 5, watchlist: bool = False, progress_callback=None):
-    """以编程方式运行增量更新（供调度器调用，避免修改 sys.argv）
-
-    参数:
-        days: 拉取最近 N 天的数据，默认 5 天
-        watchlist: 是否只更新自选股，默认 False
-        progress_callback: 进度回调(current, total, ts_code, name)
-
-    用法:
-        from scripts.init_data import run_update
-        run_update(days=5)
-        run_update(days=5, watchlist=True)  # 只更新自选股
-    """
+    """以编程方式运行增量更新（线程安全，不再修改全局 sys.argv）。"""
     global _progress_callback
     _progress_callback = progress_callback
 
-    # 防护：空库时避免触发 sys.exit(1) 导致调用者进程（如 Streamlit）崩溃退出
     freshness = check_data_freshness()
     if not freshness.get("latest_date"):
         logger.warning("数据库为空，请先运行完整数据初始化: python scripts/init_data.py --stocks 300")
         return
 
-    # 模拟命令行参数，调用 main() 执行更新
-    import sys
-    argv = ["init_data.py", "--update", "--days", str(days)]
+    return update_data(days=days, watchlist=watchlist, progress_callback=progress_callback)
+
+
+def update_data(days: int = 30, watchlist: bool = False, progress_callback=None) -> int:
+    """增量更新入口函数（显式参数传递，供 CLI 与定时/Web 服务并发安全调用）。"""
+    from datetime import datetime, timedelta
+    from core.config import beijing_now
+    from data.storage import get_conn
+
+    cb = progress_callback if progress_callback is not None else _progress_callback
+    now_bj = beijing_now()
+    end_date = now_bj.strftime("%Y%m%d")
+
+    freshness = check_data_freshness()
+    if not freshness.get("latest_date"):
+        logger.error("数据库为空，请先运行完整初始化: python scripts/init_data.py --stocks 300")
+        return 1
+
+    logger.info("=" * 50)
+    logger.info(f"增量更新模式: 补足最近 {days} 天数据")
+    logger.info(f"当前最新数据: {freshness['latest_date']}")
+    logger.info(f"有数据的股票: {freshness['active_stocks']} 只")
+
+    start_dt = now_bj - timedelta(days=days)
+    start_date = start_dt.strftime("%Y%m%d")
+    logger.info(f"拉取范围: {start_date} ~ {end_date}")
+
+    stock_df = get_instrument_list()
+    if stock_df.empty:
+        logger.error("数据库中无标的数据，请先运行完整初始化")
+        return 1
+
     if watchlist:
-        argv.append("--watchlist")
-    sys.argv = argv
+        watchlist_df = get_watchlist()
+        if watchlist_df.empty:
+            logger.warning("自选股列表为空，将更新所有标的")
+        else:
+            target_codes = set(watchlist_df["ts_code"].tolist())
+            try:
+                from strategies.momentum_rotation import ROTATION_ETF_PRESETS
+                preset_etfs = [c for c, _ in ROTATION_ETF_PRESETS]
+                if preset_etfs:
+                    with get_conn() as conn_etf:
+                        ph_e = ",".join("?" * len(preset_etfs))
+                        dl_etfs = {
+                            str(r[0]) for r in conn_etf.execute(
+                                f"SELECT DISTINCT ts_code FROM daily_price WHERE ts_code IN ({ph_e})",
+                                preset_etfs,
+                            ).fetchall()
+                        }
+                    extra_etfs = dl_etfs - target_codes
+                    if extra_etfs:
+                        target_codes.update(extra_etfs)
+                        logger.info(f"同步纳入本地已下载轮动 ETF {len(extra_etfs)} 只进行增量保鲜")
+            except Exception:
+                pass
+            stock_df = stock_df[stock_df["ts_code"].isin(target_codes)]
+            logger.info(f"自选股模式: 只更新 {len(stock_df)} 只标的（含本地轮动 ETF）")
+
+    with get_conn() as conn:
+        latest_map = dict(conn.execute(
+            "SELECT ts_code, MAX(trade_date) FROM daily_price GROUP BY ts_code"
+        ).fetchall())
+
+    success_count = 0
+    skip_count = 0
+    fail_count = 0
+    failed_targets = []
+    updated_latest_map = dict(latest_map)
+    total = len(stock_df)
+
+    for i, (_, row) in enumerate(stock_df.iterrows(), 1):
+        ts_code = row["ts_code"]
+        name = row["name"]
+
+        if cb:
+            cb(i, total, ts_code, name)
+
+        latest = latest_map.get(ts_code, "")
+        if latest and (latest > end_date or (latest == end_date and not (watchlist or now_bj.hour >= 15))):
+            updated_latest_map[ts_code] = latest
+            skip_count += 1
+            continue
+
+        skip_threshold = (now_bj - timedelta(days=days or 14)).strftime("%Y%m%d")
+        fetch_start = min(latest, skip_threshold) if latest else skip_threshold
+
+        time.sleep(random.uniform(0.3, 1.5))
+
+        try:
+            df = fetch_instrument_daily(ts_code, fetch_start, end_date)
+            if df.empty:
+                fail_count += 1
+                failed_targets.append((ts_code, name, fetch_start))
+                continue
+
+            df = clean_daily(df)
+            if df.empty:
+                fail_count += 1
+                failed_targets.append((ts_code, name, fetch_start))
+                continue
+            df = align_volume_unit(ts_code, df)
+
+            if check_split_dividend_anomaly(ts_code, df):
+                logger.warning(f"[{ts_code}] 检测到前复权基准迁移，执行安全全量重同步...")
+                if not resync_full_history(ts_code, end_date):
+                    fail_count += 1
+                    failed_targets.append((ts_code, name, fetch_start))
+                    continue
+                updated_latest_map[ts_code] = get_latest_date(ts_code) or latest
+            else:
+                save_daily(df)
+                fetched_max = str(df["trade_date"].max())
+                updated_latest_map[ts_code] = (
+                    fetched_max if latest == end_date else max(str(latest or ""), fetched_max)
+                )
+            success_count += 1
+
+            if i % 50 == 0:
+                logger.info(f"[{i}/{total}] 已更新 {success_count} 只 (跳过{skip_count}, 失败{fail_count})")
+
+        except Exception as e:
+            fail_count += 1
+            failed_targets.append((ts_code, name, fetch_start))
+            logger.warning(f"[{i}/{total}] {ts_code} {name} 更新失败: {e}")
+
+    if failed_targets:
+        logger.info(f"对 {len(failed_targets)} 只失败标的执行二次重试...")
+        time.sleep(2.0)
+        still_failed = []
+        for ts_code, name, f_start in failed_targets:
+            try:
+                df_retry = fetch_instrument_daily(ts_code, f_start, end_date)
+                if df_retry is not None and not df_retry.empty:
+                    df_retry = clean_daily(df_retry)
+                    if not df_retry.empty:
+                        df_retry = align_volume_unit(ts_code, df_retry)
+                        if check_split_dividend_anomaly(ts_code, df_retry):
+                            if resync_full_history(ts_code, end_date):
+                                updated_latest_map[ts_code] = get_latest_date(ts_code) or updated_latest_map.get(ts_code, "")
+                                success_count += 1
+                                fail_count = max(0, fail_count - 1)
+                                continue
+                        else:
+                            save_daily(df_retry)
+                            fetched_max_r = str(df_retry["trade_date"].max())
+                            updated_latest_map[ts_code] = (
+                                fetched_max_r
+                                if latest_map.get(ts_code, "") == end_date
+                                else max(str(updated_latest_map.get(ts_code, "")), fetched_max_r)
+                            )
+                            success_count += 1
+                            fail_count = max(0, fail_count - 1)
+                            continue
+                still_failed.append(f"{ts_code}({name})")
+            except Exception:
+                still_failed.append(f"{ts_code}({name})")
+        if still_failed:
+            logger.warning(f"二次重试仍未成功的标的: {', '.join(still_failed)}")
+
+    batch_vals = [v for v in updated_latest_map.values() if v]
+    batch_latest = max(batch_vals) if batch_vals else ""
+    if batch_latest:
+        lag_targets = []
+        try:
+            batch_dt = datetime.strptime(batch_latest, "%Y%m%d")
+        except ValueError:
+            batch_dt = None
+        for _, row in stock_df.iterrows():
+            tc = row["ts_code"]
+            nm = row["name"]
+            cur_dt_s = updated_latest_map.get(tc, "")
+            if not cur_dt_s or cur_dt_s >= batch_latest:
+                continue
+            if batch_dt is not None:
+                try:
+                    if (batch_dt - datetime.strptime(cur_dt_s, "%Y%m%d")).days > 7:
+                        continue
+                except ValueError:
+                    continue
+            lag_targets.append((tc, nm, cur_dt_s))
+        if lag_targets:
+            logger.warning(
+                f"检测到 {len(lag_targets)} 只非空但日期滞后标的 (< {batch_latest}): "
+                f"{', '.join(f'{c}({d})' for c, _, d in lag_targets)}，切换备用数据源补拉..."
+            )
+            skip_thr = (now_bj - timedelta(days=days or 14)).strftime("%Y%m%d")
+            for tc, nm, cur_dt_s in lag_targets:
+                f_start = min(cur_dt_s, skip_thr)
+                try:
+                    df_lag = fetch_instrument_daily(tc, f_start, end_date, skip_tickflow=True)
+                    if df_lag is None or df_lag.empty or str(df_lag["trade_date"].max()) <= cur_dt_s:
+                        time.sleep(1.5)
+                        df_lag = fetch_instrument_daily(tc, f_start, end_date)
+                    if df_lag is not None and not df_lag.empty:
+                        df_lag = clean_daily(df_lag)
+                    if df_lag is not None and not df_lag.empty and str(df_lag["trade_date"].max()) > cur_dt_s:
+                        df_lag = align_volume_unit(tc, df_lag)
+                        if check_split_dividend_anomaly(tc, df_lag):
+                            if resync_full_history(tc, end_date):
+                                updated_latest_map[tc] = get_latest_date(tc) or cur_dt_s
+                                logger.info(f"✅ 滞后标的全量重同步补齐: {tc} {nm}")
+                        else:
+                            save_daily(df_lag)
+                            updated_latest_map[tc] = str(df_lag["trade_date"].max())
+                            logger.info(f"✅ 滞后标的备用源补齐: {tc} {nm} ({cur_dt_s} -> {updated_latest_map[tc]})")
+                except Exception as e_lag:
+                    logger.warning(f"滞后标的 {tc} {nm} 备用源补拉异常: {e_lag}")
+
+    logger.info("=" * 50)
+    logger.info(f"增量更新完成！成功: {success_count}, 失败: {fail_count}")
+
+    logger.info("同步更新大盘指数数据...")
     try:
-        main()
-    finally:
-        # 清理 sys.argv，避免影响其他模块的 argparse 调用
-        sys.argv = sys.argv[:1]
+        idx_count = update_all_indices(start_date, end_date)
+        logger.info(f"指数更新完成，共 {idx_count} 条")
+        with get_conn() as conn:
+            idx_rows = conn.execute(
+                "SELECT ts_code, MAX(trade_date) FROM index_daily "
+                "WHERE ts_code IN ('000001.SH','399001.SZ','399006.SZ','000300.SH') "
+                "GROUP BY ts_code"
+            ).fetchall()
+        if idx_rows:
+            idx_max_map = {str(c): str(d or "") for c, d in idx_rows}
+            top_idx_dt = max(idx_max_map.values())
+            for idx_c, dt_v in idx_max_map.items():
+                if top_idx_dt and dt_v < top_idx_dt:
+                    logger.warning(f"指数 {idx_c} 数据滞后({dt_v} < {top_idx_dt})，尝试补拉...")
+                    df_idx = fetch_index_daily(idx_c, start_date, end_date)
+                    if df_idx is not None and not df_idx.empty:
+                        save_index_daily(df_idx)
+    except Exception as e:
+        logger.warning(f"指数更新失败: {e}")
+
+    logger.info("同步更新 ETF 列表...")
+    try:
+        etf_df = fetch_etf_list()
+        if not etf_df.empty:
+            save_etf_list(etf_df)
+            logger.info(f"ETF 列表更新完成，共 {len(etf_df)} 只")
+        else:
+            logger.warning("ETF 列表获取失败（已跳过）")
+    except Exception as e:
+        logger.warning(f"ETF 列表更新失败: {e}")
+
+    logger.info("建议将此命令加入每日定时任务")
+    return 0
 
 
 def main():
@@ -145,268 +369,7 @@ def main():
     #     - 最后同步更新大盘指数数据
     # ================================================================
     if args.update:
-        # 检查数据库是否已有数据
-        freshness = check_data_freshness()
-        if not freshness.get("latest_date"):
-            logger.error("数据库为空，请先运行完整初始化: python scripts/init_data.py --stocks 300")
-            return 1
-
-        logger.info("=" * 50)
-        logger.info(f"增量更新模式: 补足最近 {args.days} 天数据")
-        logger.info(f"当前最新数据: {freshness['latest_date']}")
-        logger.info(f"有数据的股票: {freshness['active_stocks']} 只")
-
-        # 计算拉取区间的起始日期 = 今天 - 增量天数
-        start_dt = now_bj - timedelta(days=args.days)
-        start_date = start_dt.strftime("%Y%m%d")
-        logger.info(f"拉取范围: {start_date} ~ {end_date}")
-
-        # 从数据库获取所有标的列表（股票 + ETF）
-        stock_df = get_instrument_list()
-        if stock_df.empty:
-            logger.error("数据库中无标的数据，请先运行完整初始化")
-            return 1
-
-        # 自选股模式：只更新自选股（并自动纳入本地已下载的多资产轮动 ETF，防止双舱数据源滞后）
-        from data.storage import get_conn
-        if args.watchlist:
-            watchlist_df = get_watchlist()
-            if watchlist_df.empty:
-                logger.warning("自选股列表为空，将更新所有标的")
-            else:
-                target_codes = set(watchlist_df["ts_code"].tolist())
-                try:
-                    from strategies.momentum_rotation import ROTATION_ETF_PRESETS
-                    preset_etfs = [c for c, _ in ROTATION_ETF_PRESETS]
-                    if preset_etfs:
-                        with get_conn() as conn_etf:
-                            ph_e = ",".join("?" * len(preset_etfs))
-                            dl_etfs = {
-                                str(r[0]) for r in conn_etf.execute(
-                                    f"SELECT DISTINCT ts_code FROM daily_price WHERE ts_code IN ({ph_e})",
-                                    preset_etfs,
-                                ).fetchall()
-                            }
-                        extra_etfs = dl_etfs - target_codes
-                        if extra_etfs:
-                            target_codes.update(extra_etfs)
-                            logger.info(f"同步纳入本地已下载轮动 ETF {len(extra_etfs)} 只进行增量保鲜")
-                except Exception:
-                    pass
-                stock_df = stock_df[stock_df["ts_code"].isin(target_codes)]
-                logger.info(f"自选股模式: 只更新 {len(stock_df)} 只标的（含本地轮动 ETF）")
-
-        # 批量查询每只股票的最新日期（一次SQL查完，比逐条查快100倍）
-        with get_conn() as conn:
-            latest_map = dict(conn.execute(
-                "SELECT ts_code, MAX(trade_date) FROM daily_price GROUP BY ts_code"
-            ).fetchall())
-
-        # 统计变量
-        success_count = 0  # 成功更新数
-        skip_count = 0     # 跳过数（已是最新）
-        fail_count = 0     # 失败数
-        failed_targets = []  # 失败待重试标的列表 (ts_code, name, fetch_start)
-        updated_latest_map = dict(latest_map)
-        total = len(stock_df)
-
-        # ---------- 遍历每只股票拉取增量数据 ----------
-        for i, (_, row) in enumerate(stock_df.iterrows(), 1):
-            ts_code = row["ts_code"]  # 股票代码 e.g. "000001.SZ"
-            name = row["name"]        # 股票名称 e.g. "平安银行"
-
-            # 进度回调
-            if _progress_callback:
-                _progress_callback(i, total, ts_code, name)
-
-            latest = latest_map.get(ts_code, "")
-            # 若本地已有比今天还晚的日期则跳过；
-            # 若恰好是今天(latest == end_date)，盘中抓的可能只是未收盘快照，自选股模式或 15:00 收盘后需重拉覆写终值
-            if latest and (latest > end_date or (latest == end_date and not (args.watchlist or now_bj.hour >= 15))):
-                updated_latest_map[ts_code] = latest
-                skip_count += 1
-                continue
-
-            # 增量起始日期：覆盖最近14天或自本地最新断点起补齐（确保长期未更新的标的不被遗漏）
-            skip_threshold = (now_bj - timedelta(days=args.days or 14)).strftime("%Y%m%d")
-            if latest:
-                fetch_start = min(latest, skip_threshold)
-            else:
-                fetch_start = skip_threshold
-
-            # 限速：每只请求前随机休眠 0.3~1.5 秒
-            # AKShare免费API有频率限制，随机休眠可有效降低被限流的概率
-            time.sleep(random.uniform(0.3, 1.5))
-
-            try:
-                # 按标的类型路由：ETF 走 TickFlow/Baostock/AKShare，股票走多源级联
-                df = fetch_instrument_daily(ts_code, fetch_start, end_date)
-                if df.empty:
-                    fail_count += 1
-                    failed_targets.append((ts_code, name, fetch_start))
-                    continue    # 所有数据源均无数据，记录失败并跳过
-
-                # 数据清洗（OHLC验证、停牌处理、去重等）
-                df = clean_daily(df)
-                if df.empty:
-                    fail_count += 1
-                    failed_targets.append((ts_code, name, fetch_start))
-                    continue
-                # 落库前对齐历史成交量单位，防止数据源切换造成 100 倍断层
-                df = align_volume_unit(ts_code, df)
-
-                # 前复权基准迁移保护：全量重拉成功并通过安全校验才替换；
-                # 失败则跳过本标的，绝不清库、也不写回基准已断裂的增量数据
-                if check_split_dividend_anomaly(ts_code, df):
-                    logger.warning(f"[{ts_code}] 检测到前复权基准迁移，执行安全全量重同步...")
-                    if not resync_full_history(ts_code, end_date):
-                        fail_count += 1
-                        failed_targets.append((ts_code, name, fetch_start))
-                        continue
-                    updated_latest_map[ts_code] = get_latest_date(ts_code) or latest
-                else:
-                    # 写入数据库（INSERT OR REPLACE，安全重复执行）
-                    save_daily(df)
-                    fetched_max = str(df["trade_date"].max())
-                    updated_latest_map[ts_code] = (
-                        fetched_max if latest == end_date else max(str(latest or ""), fetched_max)
-                    )
-                success_count += 1
-
-                # 每50只打印一次进度
-                if i % 50 == 0:
-                    logger.info(f"[{i}/{total}] 已更新 {success_count} 只 (跳过{skip_count}, 失败{fail_count})")
-
-            except Exception as e:
-                fail_count += 1
-                failed_targets.append((ts_code, name, fetch_start))
-                logger.warning(f"[{i}/{total}] {ts_code} {name} 更新失败: {e}")
-
-        # ---------- 失败/滞后标的自动二次重试 ----------
-        if failed_targets:
-            logger.info(f"对 {len(failed_targets)} 只失败标的执行二次重试...")
-            time.sleep(2.0)
-            still_failed = []
-            for ts_code, name, f_start in failed_targets:
-                try:
-                    df_retry = fetch_instrument_daily(ts_code, f_start, end_date)
-                    if df_retry is not None and not df_retry.empty:
-                        df_retry = clean_daily(df_retry)
-                        if not df_retry.empty:
-                            df_retry = align_volume_unit(ts_code, df_retry)
-                            if check_split_dividend_anomaly(ts_code, df_retry):
-                                if resync_full_history(ts_code, end_date):
-                                    updated_latest_map[ts_code] = get_latest_date(ts_code) or updated_latest_map.get(ts_code, "")
-                                    success_count += 1
-                                    fail_count = max(0, fail_count - 1)
-                                    continue
-                            else:
-                                save_daily(df_retry)
-                                fetched_max_r = str(df_retry["trade_date"].max())
-                                updated_latest_map[ts_code] = (
-                                    fetched_max_r
-                                    if latest_map.get(ts_code, "") == end_date
-                                    else max(str(updated_latest_map.get(ts_code, "")), fetched_max_r)
-                                )
-                                success_count += 1
-                                fail_count = max(0, fail_count - 1)
-                                continue
-                    still_failed.append(f"{ts_code}({name})")
-                except Exception:
-                    still_failed.append(f"{ts_code}({name})")
-            if still_failed:
-                logger.warning(f"二次重试仍未成功的标的: {', '.join(still_failed)}")
-
-        # ---------- 非空但滞后检测与绕开缓存备用源补拉 ----------
-        batch_vals = [v for v in updated_latest_map.values() if v]
-        batch_latest = max(batch_vals) if batch_vals else ""
-        if batch_latest:
-            lag_targets = []
-            try:
-                batch_dt = datetime.strptime(batch_latest, "%Y%m%d")
-            except ValueError:
-                batch_dt = None
-            for _, row in stock_df.iterrows():
-                tc = row["ts_code"]
-                nm = row["name"]
-                cur_dt_s = updated_latest_map.get(tc, "")
-                if not cur_dt_s or cur_dt_s >= batch_latest:
-                    continue
-                if batch_dt is not None:
-                    try:
-                        if (batch_dt - datetime.strptime(cur_dt_s, "%Y%m%d")).days > 7:
-                            continue
-                    except ValueError:
-                        continue
-                lag_targets.append((tc, nm, cur_dt_s))
-            if lag_targets:
-                logger.warning(
-                    f"检测到 {len(lag_targets)} 只非空但日期滞后标的 (< {batch_latest}): "
-                    f"{', '.join(f'{c}({d})' for c, _, d in lag_targets)}，切换备用数据源补拉..."
-                )
-                skip_thr = (now_bj - timedelta(days=args.days or 14)).strftime("%Y%m%d")
-                for tc, nm, cur_dt_s in lag_targets:
-                    f_start = min(cur_dt_s, skip_thr)
-                    try:
-                        df_lag = fetch_instrument_daily(tc, f_start, end_date, skip_tickflow=True)
-                        if df_lag is None or df_lag.empty or str(df_lag["trade_date"].max()) <= cur_dt_s:
-                            time.sleep(1.5)
-                            df_lag = fetch_instrument_daily(tc, f_start, end_date)
-                        if df_lag is not None and not df_lag.empty:
-                            df_lag = clean_daily(df_lag)
-                        if df_lag is not None and not df_lag.empty and str(df_lag["trade_date"].max()) > cur_dt_s:
-                            df_lag = align_volume_unit(tc, df_lag)
-                            if check_split_dividend_anomaly(tc, df_lag):
-                                if resync_full_history(tc, end_date):
-                                    updated_latest_map[tc] = get_latest_date(tc) or cur_dt_s
-                                    logger.info(f"✅ 滞后标的全量重同步补齐: {tc} {nm}")
-                            else:
-                                save_daily(df_lag)
-                                updated_latest_map[tc] = str(df_lag["trade_date"].max())
-                                logger.info(f"✅ 滞后标的备用源补齐: {tc} {nm} ({cur_dt_s} -> {updated_latest_map[tc]})")
-                    except Exception as e_lag:
-                        logger.warning(f"滞后标的 {tc} {nm} 备用源补拉异常: {e_lag}")
-
-        logger.info("=" * 50)
-        logger.info(f"增量更新完成！成功: {success_count}, 失败: {fail_count}")
-
-        # ---------- 同步更新大盘指数数据（含滞后指数补拉与健康告警） ----------
-        logger.info("同步更新大盘指数数据...")
-        try:
-            idx_count = update_all_indices(start_date, end_date)
-            logger.info(f"指数更新完成，共 {idx_count} 条")
-            with get_conn() as conn:
-                idx_rows = conn.execute(
-                    "SELECT ts_code, MAX(trade_date) FROM index_daily "
-                    "WHERE ts_code IN ('000001.SH','399001.SZ','399006.SZ','000300.SH') "
-                    "GROUP BY ts_code"
-                ).fetchall()
-            if idx_rows:
-                idx_max_map = {str(c): str(d or "") for c, d in idx_rows}
-                top_idx_dt = max(idx_max_map.values())
-                for idx_c, dt_v in idx_max_map.items():
-                    if top_idx_dt and dt_v < top_idx_dt:
-                        logger.warning(f"指数 {idx_c} 数据滞后({dt_v} < {top_idx_dt})，尝试补拉...")
-                        df_idx = fetch_index_daily(idx_c, start_date, end_date)
-                        if df_idx is not None and not df_idx.empty:
-                            save_index_daily(df_idx)
-        except Exception as e:
-            logger.warning(f"指数更新失败: {e}")
-
-        # ---------- 同步更新 ETF 列表 ----------
-        logger.info("同步更新 ETF 列表...")
-        try:
-            etf_df = fetch_etf_list()
-            if not etf_df.empty:
-                save_etf_list(etf_df)
-                logger.info(f"ETF 列表更新完成，共 {len(etf_df)} 只")
-            else:
-                logger.warning("ETF 列表获取失败（已跳过）")
-        except Exception as e:
-            logger.warning(f"ETF 列表更新失败: {e}")
-
-        logger.info(f"建议将此命令加入每日定时任务")
-        return  # 增量更新模式结束
+        return update_data(days=args.days, watchlist=args.watchlist)
 
 
     # ================================================================

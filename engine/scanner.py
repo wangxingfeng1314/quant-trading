@@ -132,9 +132,10 @@ def _scan_single_stock(
         return []
 
     # ---------- 策略可信度权重校准与同股多空冲突消解 ----------
-    from services.signal_service import STRATEGY_CREDIBILITY_WEIGHTS
+    from services.signal_service import get_strategy_credibility_weights
+    cred_weights = get_strategy_credibility_weights()
     for sig in raw_signals:
-        weight = STRATEGY_CREDIBILITY_WEIGHTS.get(sig.strategy, 1.0)
+        weight = cred_weights.get(sig.strategy, 1.0)
         sig.score = round(min(max(sig.score * weight, 0.10), 1.0), 2)
 
     if len(strategy_instances) <= 1:
@@ -302,13 +303,14 @@ def _scan_cross_sectional(
     if not panel_data:
         return []
 
-    from services.signal_service import STRATEGY_CREDIBILITY_WEIGHTS
+    from services.signal_service import get_strategy_credibility_weights
+    cred_weights = get_strategy_credibility_weights()
     out_signals = []
     for strat in cross_strats:
         try:
             sigs = strat.on_bar(latest_dt, panel_data, None)
             for s in sigs:
-                weight = STRATEGY_CREDIBILITY_WEIGHTS.get(s.strategy, 1.0)
+                weight = cred_weights.get(s.strategy, 1.0)
                 s.score = round(min(max(s.score * weight, 0.10), 1.0), 2)
                 out_signals.append(s)
         except Exception as e:

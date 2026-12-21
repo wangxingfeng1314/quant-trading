@@ -203,3 +203,98 @@ def test_scheduler_job_listener_logs_real_elapsed(monkeypatch, tmp_path, caplog)
         assert any("执行成功 (耗时 " in r.message and "s)" in r.message for r in caplog.records)
     finally:
         scheduler.stop()
+
+
+def test_tencent_valuation_extras_parse_and_backfill(monkeypatch):
+    import services.valuation_service as vs
+
+    # Construct exact indices (45=tmv, 46=pb, 52=pe_ttm, 64=div_yield)
+    fields = ["0"] * 70
+    fields[1], fields[2], fields[3] = "招商银行", "600036", "42.73"
+    fields[39], fields[45], fields[46], fields[52], fields[64] = "7.05", "10776.44", "0.91", "6.94", "4.72"
+    raw = f'v_sh600036="{"~".join(fields)}";'
+
+    import requests as rq
+    monkeypatch.setattr(rq, "get", lambda *a, **kw: SimpleNamespace(status_code=200, text=raw))
+    extras = vs._fetch_tencent_valuation_extras(["600036.SH"])
+    assert extras["600036.SH"]["dividend_yield"] == 4.72
+    assert extras["600036.SH"]["market_cap_yi"] == 10776.44
+    assert extras["600036.SH"]["pe_ttm"] == 6.94
+    assert extras["600036.SH"]["pb"] == 0.91
+
+
+def test_dynamic_strategy_weights_fallback_and_adjust(isolated_db):
+    import services.signal_service as ss
+    from datetime import timedelta
+    from core.config import beijing_now
+
+    st = isolated_db
+    # 样本不足 -> 回退静态先验
+    w_prior = ss.compute_dynamic_strategy_weights(lookback_days=120, min_samples=20)
+    assert w_prior == ss.STRATEGY_CREDIBILITY_WEIGHTS
+
+    # 造 25 个 bollinger_reversal 强盈利 BUY 样本
+    end_dt = beijing_now()
+    dates = [(end_dt - timedelta(days=i)).strftime("%Y%m%d") for i in range(60, -1, -1)]
+    closes = [10.0 * (1.01 ** i) for i in range(len(dates))]
+    df = pd.DataFrame({
+        "ts_code": "600036.SH", "trade_date": dates,
+        "open": closes, "high": closes, "low": closes, "close": closes,
+        "volume": 100000.0, "amount": 1000000.0,
+    })
+    st.save_daily(df)
+    sigs = [
+        Signal("600036.SH", dates[i], "bollinger_reversal", "BUY", 0.7, "test", closes[i])
+        for i in range(25)
+    ]
+    st.save_signals_batch(sigs)
+    w_dyn = ss.compute_dynamic_strategy_weights(lookback_days=200, min_samples=20)
+    assert w_dyn["bollinger_reversal"] > ss.STRATEGY_CREDIBILITY_WEIGHTS["bollinger_reversal"]
+    assert 0.85 <= w_dyn["bollinger_reversal"] <= 1.15
+
+
+def test_scheduler_skips_duplicate_file_handler_in_log_dir(monkeypatch, tmp_path):
+    import logging
+    import logging.handlers
+    import scheduler
+
+    class FakeScheduler:
+        def __init__(self, *args, **kwargs):
+            self.running = True
+        def add_job(self, *args, **kwargs):
+            pass
+        def add_listener(self, *args, **kwargs):
+            pass
+        def start(self):
+            pass
+        def shutdown(self, **kwargs):
+            self.running = False
+
+    svc_log = tmp_path / "scheduler_service.log"
+    existing_h = logging.handlers.RotatingFileHandler(svc_log, maxBytes=1024, backupCount=1, encoding="utf-8")
+    root = logging.getLogger()
+    root.addHandler(existing_h)
+    monkeypatch.setattr(scheduler, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(scheduler, "BackgroundScheduler", FakeScheduler)
+    monkeypatch.setattr(scheduler, "SCHEDULER_ENABLED", True)
+    try:
+        scheduler.start()
+        assert scheduler._LOG_HANDLER is None
+        assert not (tmp_path / "scheduler.log").exists()
+    finally:
+        scheduler.stop()
+        root.removeHandler(existing_h)
+        existing_h.close()
+
+
+def test_init_data_run_update_does_not_mutate_sys_argv(monkeypatch):
+    import sys
+    import scripts.init_data as init_data
+
+    orig_argv = list(sys.argv)
+    called = {}
+    monkeypatch.setattr(init_data, "check_data_freshness", lambda: {"latest_date": "20261218", "active_stocks": 10})
+    monkeypatch.setattr(init_data, "update_data", lambda **kw: called.update(kw) or 0)
+    init_data.run_update(days=7, watchlist=True)
+    assert sys.argv == orig_argv
+    assert called["days"] == 7 and called["watchlist"] is True

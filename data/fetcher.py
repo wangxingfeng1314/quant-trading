@@ -271,7 +271,7 @@ def _fetch_stock_list_tickflow() -> pd.DataFrame:
                 url,
                 params={"type": "stock"},
                 headers={"x-api-key": TICKFLOW_API_KEY},
-                timeout=15,
+                timeout=(5, 10),
             )
             resp.raise_for_status()                 # 非 2xx 抛异常（含 429 限流）
             data = resp.json().get("data") or []    # 标的列表
@@ -385,7 +385,7 @@ def fetch_etf_list() -> pd.DataFrame:
                 url,
                 params={"type": "etf"},
                 headers={"x-api-key": TICKFLOW_API_KEY},
-                timeout=15,
+                timeout=(5, 10),
             )
             resp.raise_for_status()
             data = resp.json().get("data") or []
@@ -798,7 +798,7 @@ def _fetch_daily_tickflow(ts_code: str, start_date: str,
                     "adjust": "forward",        # 前复权
                 },
                 headers={"x-api-key": TICKFLOW_API_KEY},
-                timeout=15,
+                timeout=(5, 10),
             )
             resp.raise_for_status()             # 非 2xx 抛异常（含 429 限流）
 
@@ -1296,7 +1296,7 @@ def _fetch_index_daily_tickflow(index_code: str, start_date: str = "",
             url,
             params=params,
             headers={"x-api-key": TICKFLOW_API_KEY},
-            timeout=15,
+            timeout=(5, 10),
         )
         resp.raise_for_status()          # 非 2xx 抛异常（含 429 限流）
 

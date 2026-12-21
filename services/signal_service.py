@@ -22,6 +22,72 @@ STRATEGY_CREDIBILITY_WEIGHTS: Dict[str, float] = {
 }
 
 
+def compute_dynamic_strategy_weights(
+    lookback_days: int = 120,
+    min_samples: int = 20,
+) -> Dict[str, float]:
+    """基于线上 signal 表历史前瞻收益（5日/10日均值与胜率）滚动校准策略权重。
+
+    仅当某策略近 lookback_days 日内有效样本数 >= min_samples 时，向实测表现做收缩调整，
+    权重裁剪在 [0.85, 1.15] 范围内；数据不足或查库异常时平滑回退到静态先验。
+    """
+    import os
+    from datetime import timedelta
+    from core.config import beijing_now
+    from data.storage import get_conn
+
+    weights = dict(STRATEGY_CREDIBILITY_WEIGHTS)
+    cutoff = (beijing_now() - timedelta(days=max(30, int(lookback_days)))).strftime("%Y%m%d")
+    try:
+        with get_conn() as conn:
+            for strat, prior_w in STRATEGY_CREDIBILITY_WEIGHTS.items():
+                rows = conn.execute(
+                    "SELECT ts_code, trade_date, direction, price_ref FROM signal "
+                    "WHERE strategy = ? AND trade_date >= ? ORDER BY trade_date",
+                    (strat, cutoff),
+                ).fetchall()
+                if len(rows) < min_samples:
+                    continue
+                edge_scores: List[float] = []
+                for ts_code, t_date, direction, price_ref in rows:
+                    p0 = float(price_ref or 0.0)
+                    if p0 <= 0:
+                        continue
+                    px = conn.execute(
+                        "SELECT close FROM daily_price WHERE ts_code = ? AND trade_date > ? "
+                        "ORDER BY trade_date ASC LIMIT 10",
+                        (ts_code, t_date),
+                    ).fetchall()
+                    if len(px) < 5:
+                        continue
+                    sign = 1.0 if str(direction).upper() == "BUY" else -1.0
+                    r5 = (float(px[4][0]) / p0 - 1.0) * sign
+                    r10 = ((float(px[9][0]) / p0 - 1.0) * sign) if len(px) >= 10 else r5
+                    edge_scores.append(0.5 * r5 + 0.5 * r10)
+                if len(edge_scores) < min_samples:
+                    continue
+                avg_edge = sum(edge_scores) / len(edge_scores)
+                win_rate = sum(1 for x in edge_scores if x > 0) / len(edge_scores)
+                # 实测质量映射为温和修正（围绕 1.0 上下浮动），与先验按样本置信度收缩融合
+                emp_w = 1.0 + (win_rate - 0.50) * 0.40 + max(-0.08, min(0.08, avg_edge * 2.0))
+                trust = min(1.0, len(edge_scores) / 60.0)
+                blended = (1.0 - trust) * prior_w + trust * emp_w
+                weights[strat] = round(min(1.15, max(0.85, blended)), 3)
+    except Exception as e:
+        logger.debug(f"动态策略权重校准回退静态先验: {e}")
+    return weights
+
+
+def get_strategy_credibility_weights(use_dynamic: Optional[bool] = None) -> Dict[str, float]:
+    """获取策略可信度权重（默认读取环境变量 SCANNER_DYNAMIC_WEIGHTS，未启用时返回静态先验）。"""
+    import os
+    if use_dynamic is None:
+        use_dynamic = os.getenv("SCANNER_DYNAMIC_WEIGHTS", "false").lower() in ("1", "true", "yes")
+    if use_dynamic:
+        return compute_dynamic_strategy_weights()
+    return dict(STRATEGY_CREDIBILITY_WEIGHTS)
+
+
 def classify_index_regime(
     close: float,
     ma20: float,

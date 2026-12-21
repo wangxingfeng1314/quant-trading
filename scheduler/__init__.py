@@ -342,22 +342,30 @@ def start():
         logger.warning("调度器已在运行中，跳过重复启动")
         return
 
-    # 配置日志：start()/stop() 可反复调用，handler 必须去重，否则同一条日志
-    # 会被写多份，文件句柄也会随热重载不断累积
+    # 配置日志：start()/stop() 可反复调用，handler 必须去重；
+    # 若独立守护进程 scheduler.service 已在 root logger 挂载 LOG_DIR 下的 FileHandler，
+    # 不再重复挂载 scheduler.log，避免同一条日志双写落盘。
     if _LOG_HANDLER is None:
-        log_file = LOG_DIR / "scheduler.log"
-        fh = logging.handlers.RotatingFileHandler(
-            log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
-        )
-        fh.setLevel(logging.INFO)
-        fh.setFormatter(logging.Formatter(
-            "%(asctime)s [%(levelname)s] %(message)s"
-        ))
         root_logger = logging.getLogger()
         if root_logger.level == logging.NOTSET or root_logger.level > logging.INFO:
             root_logger.setLevel(logging.INFO)
-        root_logger.addHandler(fh)
-        _LOG_HANDLER = fh
+        log_dir_resolved = LOG_DIR.resolve()
+        has_dir_file_handler = any(
+            isinstance(h, logging.FileHandler)
+            and Path(getattr(h, "baseFilename", "")).resolve().parent == log_dir_resolved
+            for h in root_logger.handlers
+        )
+        if not has_dir_file_handler:
+            log_file = LOG_DIR / "scheduler.log"
+            fh = logging.handlers.RotatingFileHandler(
+                log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+            )
+            fh.setLevel(logging.INFO)
+            fh.setFormatter(logging.Formatter(
+                "%(asctime)s [%(levelname)s] %(message)s"
+            ))
+            root_logger.addHandler(fh)
+            _LOG_HANDLER = fh
 
     # 创建后台调度器
     _scheduler = BackgroundScheduler(

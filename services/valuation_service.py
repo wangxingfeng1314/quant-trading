@@ -120,6 +120,64 @@ def _fetch_valuations_baostock(stock_codes: list[str], now_iso: str) -> dict[str
     return out
 
 
+def _fetch_tencent_valuation_extras(stock_codes: list[str], timeout: float = 8.0) -> dict[str, dict]:
+    """通过腾讯行情批量接口轻量补全个股股息率(%)、总市值(亿元)与 PE/PB（单次请求，零全市场限流）。"""
+    out: dict[str, dict] = {}
+    q_map: dict[str, str] = {}
+    for raw in stock_codes:
+        code = str(raw or "").strip().upper()
+        if "." not in code:
+            continue
+        sym, exch = code.split(".", 1)
+        if exch == "SH":
+            q_map[f"sh{sym}"] = code
+        elif exch == "SZ":
+            q_map[f"sz{sym}"] = code
+        elif exch == "BJ":
+            q_map[f"bj{sym}"] = code
+    if not q_map:
+        return out
+
+    import requests
+
+    keys = list(q_map.keys())
+    for i in range(0, len(keys), 50):
+        batch = keys[i:i + 50]
+        try:
+            resp = requests.get(f"https://qt.gtimg.cn/q={','.join(batch)}", timeout=timeout)
+            if resp.status_code != 200 or not resp.text:
+                continue
+            for line in resp.text.strip().splitlines():
+                if "=" not in line or '"' not in line:
+                    continue
+                lhs, rhs = line.split("=", 1)
+                q_key = lhs.strip().removeprefix("v_").lower()
+                ts_code = q_map.get(q_key)
+                if not ts_code:
+                    continue
+                payload = rhs.strip().strip(';').strip('"')
+                parts = payload.split("~")
+                if len(parts) <= 46:
+                    continue
+                mv_yi = _to_float(parts[45])
+                pb_v = _to_float(parts[46])
+                pe_ttm = _to_float(parts[52]) if len(parts) > 52 else None
+                if pe_ttm is None:
+                    pe_ttm = _to_float(parts[39]) if len(parts) > 39 else None
+                div_y = _to_float(parts[64]) if len(parts) > 64 else None
+                if div_y is not None and (div_y < 0 or div_y > 30):
+                    div_y = None
+                out[ts_code] = {
+                    "market_cap_yi": round(mv_yi, 2) if (mv_yi is not None and mv_yi > 0) else None,
+                    "dividend_yield": round(div_y, 2) if div_y is not None else None,
+                    "pe_ttm": round(pe_ttm, 2) if pe_ttm is not None else None,
+                    "pb": round(pb_v, 2) if pb_v is not None else None,
+                }
+        except Exception as e:
+            logger.debug(f"腾讯批量估值补缺跳过: {e}")
+    return out
+
+
 def fetch_and_cache_valuations(ts_codes: list[str]) -> dict:
     """尽力抓取并缓存标的估值快照（离线或限流时自动降级返回已有缓存）。"""
     clean_codes = list(dict.fromkeys(str(c).strip() for c in (ts_codes or []) if str(c).strip()))
@@ -209,6 +267,43 @@ def fetch_and_cache_valuations(ts_codes: list[str]) -> dict:
         except Exception as e:
             logger.debug(f"AKShare 获取估值快照跳过: {e}")
 
+    # 4. 腾讯批量接口补全缺失的股息率(%)与总市值(亿元)（Baostock 不返回这两项，单次请求 <0.5s）
+    need_extras = [
+        c for c in stock_codes
+        if (c not in fetched_rows)
+        or fetched_rows[c].get("dividend_yield") is None
+        or fetched_rows[c].get("market_cap_yi") is None
+    ]
+    if need_extras:
+        extras = _fetch_tencent_valuation_extras(need_extras)
+        for c, ex in extras.items():
+            if c in fetched_rows:
+                row = fetched_rows[c]
+                if row.get("dividend_yield") is None and ex.get("dividend_yield") is not None:
+                    row["dividend_yield"] = ex["dividend_yield"]
+                if row.get("market_cap_yi") is None and ex.get("market_cap_yi") is not None:
+                    row["market_cap_yi"] = ex["market_cap_yi"]
+                if row.get("pe_ttm") is None and ex.get("pe_ttm") is not None:
+                    row["pe_ttm"] = ex["pe_ttm"]
+                if row.get("pb") is None and ex.get("pb") is not None:
+                    row["pb"] = ex["pb"]
+                if row.get("roe") is None:
+                    row["roe"] = _estimate_implied_roe(row.get("pe_ttm"), row.get("pb"))
+            elif ex.get("pe_ttm") is not None or ex.get("pb") is not None or ex.get("market_cap_yi") is not None:
+                pe_v = ex.get("pe_ttm")
+                pb_v = ex.get("pb")
+                fetched_rows[c] = {
+                    "ts_code": c,
+                    "pe_ttm": pe_v,
+                    "pb": pb_v,
+                    "dividend_yield": ex.get("dividend_yield"),
+                    "roe": _estimate_implied_roe(pe_v, pb_v),
+                    "market_cap_yi": ex.get("market_cap_yi"),
+                    "pe_percentile": None,
+                    "next_report_date": "",
+                    "updated_at": now_iso,
+                }
+
     if fetched_rows:
         try:
             save_valuation_batch(list(fetched_rows.values()))
@@ -243,6 +338,9 @@ def refresh_watchlist_valuations_if_stale(
             need_refresh.append(code)
             continue
         if (info.get("pe_ttm") or 0) > 0 and info.get("pe_percentile") is None:
+            need_refresh.append(code)
+            continue
+        if info.get("dividend_yield") is None or info.get("market_cap_yi") is None:
             need_refresh.append(code)
             continue
         try:
