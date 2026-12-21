@@ -19,6 +19,10 @@ ROTATION_ETF_PRESETS = [
     ("511010.SH", "国债ETF"),
 ]
 
+# 防御避险锚（如国债 ETF）：波动率远低于权益/黄金，直接参与 comp_mom/vol 排名会长期霸榜挤占权益仓位；
+# 改为仅在风险资产合格数量不足 top_k 时顺位填补避险仓位。
+DEFENSIVE_ETF_CODES = {"511010.SH"}
+
 
 class MomentumRotationStrategy(BaseStrategy):
     """多资产风险调整动量轮动策略
@@ -128,6 +132,7 @@ class MomentumRotationStrategy(BaseStrategy):
 
         snapshots = {}
         entry_candidates = []
+        defensive_entry_candidates = []
         hold_candidates = []
         ma_floor_factor = 1.0 - self.ma_exit_tolerance
         for ts_code, df in data.items():
@@ -135,17 +140,24 @@ class MomentumRotationStrategy(BaseStrategy):
             if snap is None:
                 continue
             snapshots[ts_code] = snap
-            # 新开仓：短期与复合动量均 > 0 且收盘站在均线之上
-            if snap["mom"] > 0 and snap["comp_mom"] > 0 and snap["close"] >= snap["ma"]:
-                entry_candidates.append((snap["rs"], ts_code, snap))
-            # 续持缓冲池：复合动量 > 0 且未跌破均线容忍带
-            if snap["comp_mom"] > 0 and snap["close"] >= snap["ma"] * ma_floor_factor:
-                hold_candidates.append((snap["rs"], ts_code, snap))
+            is_defensive = ts_code in DEFENSIVE_ETF_CODES
+            if is_defensive:
+                # 避险锚仅要求复合动量 >= 0 且站上均线，待风险资产不足 top_k 时顺位补位
+                if snap["comp_mom"] > 0 and snap["close"] >= snap["ma"]:
+                    defensive_entry_candidates.append((snap["rs"], ts_code, snap))
+            else:
+                # 风险资产新开仓：短期与复合动量均 > 0 且收盘站在均线之上
+                if snap["mom"] > 0 and snap["comp_mom"] > 0 and snap["close"] >= snap["ma"]:
+                    entry_candidates.append((snap["rs"], ts_code, snap))
+                # 续持缓冲池：复合动量 > 0 且未跌破均线容忍带
+                if snap["comp_mom"] > 0 and snap["close"] >= snap["ma"] * ma_floor_factor:
+                    hold_candidates.append((snap["rs"], ts_code, snap))
 
         if not snapshots:
             return []
 
         entry_candidates.sort(key=lambda item: item[0], reverse=True)
+        defensive_entry_candidates.sort(key=lambda item: item[0], reverse=True)
         hold_candidates.sort(key=lambda item: item[0], reverse=True)
         keep_rank_limit = self.top_k + self.hold_rank_buffer
         keep_eligible = {c for _, c, _ in hold_candidates[:keep_rank_limit]}
@@ -153,7 +165,7 @@ class MomentumRotationStrategy(BaseStrategy):
         signals: List[Signal] = []
 
         if portfolio is not None:
-            # 优先保留仍在缓冲带内（前 top_k + hold_rank_buffer 且未破容忍均线）的现有持仓
+            # 优先保留仍在缓冲带内（前 top_k + hold_rank_buffer 且未破容忍均线）的现有风险资产持仓
             target_codes: List[str] = []
             if self.hold_rank_buffer > 0:
                 held_keep = [
@@ -163,6 +175,12 @@ class MomentumRotationStrategy(BaseStrategy):
                 held_keep.sort(key=lambda c: snapshots[c]["rs"], reverse=True)
                 target_codes.extend(held_keep[:self.top_k])
             for _, ts_code, _ in entry_candidates:
+                if len(target_codes) >= self.top_k:
+                    break
+                if ts_code not in target_codes:
+                    target_codes.append(ts_code)
+            # 风险资产不足 top_k 时，用避险锚填补剩余仓位
+            for _, ts_code, _ in defensive_entry_candidates:
                 if len(target_codes) >= self.top_k:
                     break
                 if ts_code not in target_codes:
@@ -220,7 +238,9 @@ class MomentumRotationStrategy(BaseStrategy):
             except Exception:
                 held_set = set()
 
-            selected = entry_candidates[:self.top_k]
+            selected = list(entry_candidates[:self.top_k])
+            if len(selected) < self.top_k:
+                selected.extend(defensive_entry_candidates[:self.top_k - len(selected)])
             target_set = {c for _, c, _ in selected}
 
             for rank, (_, ts_code, snap) in enumerate(selected, start=1):
@@ -229,6 +249,7 @@ class MomentumRotationStrategy(BaseStrategy):
                 prefix = "[持仓续持·无需加仓] " if is_held else ""
                 if is_held:
                     buy_score = round(max(0.45, buy_score - 0.15), 2)
+                defensive_tag = "[防御避险] " if ts_code in DEFENSIVE_ETF_CODES else ""
                 signals.append(Signal(
                     ts_code=ts_code,
                     trade_date=trade_date,
@@ -236,7 +257,7 @@ class MomentumRotationStrategy(BaseStrategy):
                     direction="BUY",
                     score=buy_score,
                     reason=(
-                        f"{prefix}动量轮动第{rank}名优选: {self.lookback}日涨{snap['mom'] * 100:+.1f}%，"
+                        f"{prefix}{defensive_tag}动量轮动第{rank}名优选: {self.lookback}日涨{snap['mom'] * 100:+.1f}%，"
                         f"复合夏普动量{snap['rs']:.2f}，强于MA{self.ma_filter_period}"
                     ),
                     price_ref=snap["close"],

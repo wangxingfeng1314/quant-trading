@@ -19,6 +19,7 @@ from core.config import (
     SCANNER_MIN_DAILY_AMOUNT, SCANNER_FILTER_SUSPENDED,
     SCANNER_MIN_BUY_SCORE, SCANNER_WHIPSAW_COOLDOWN_DAYS,
     SCANNER_SELL_DEDUP_DAYS, SCANNER_BEAR_BLOCK_TREND_BUY,
+    beijing_now,
 )
 
 logger = logging.getLogger(__name__)
@@ -402,7 +403,17 @@ def _apply_cross_day_whipsaw_guard(
                 prev_sells = sell_cache[cache_key]
 
                 if sig.direction == "BUY" and cooldown_days > 0:
-                    recent_buys_block = [r for r in prev_sells if str(r[0]) >= min_buy_dt]
+                    # 隔离策略池与已下线历史策略：避免个股策略（如 kdj_cross）或已废弃策略
+                    # 跨池拦截 ETF 横截面动量轮动（如 momentum_rotation）买单
+                    sig_is_cross = bool(getattr(STRATEGY_REGISTRY.get(sig.strategy), "is_cross_sectional", False))
+                    same_pool_active = {
+                        n for n, cls in STRATEGY_REGISTRY.items()
+                        if bool(getattr(cls, "is_cross_sectional", False)) == sig_is_cross
+                    }
+                    recent_buys_block = [
+                        r for r in prev_sells
+                        if str(r[0]) >= min_buy_dt and str(r[1]) in same_pool_active
+                    ]
                     if recent_buys_block and len(buy_strats_by_code.get(code, set())) < 2:
                         prev_date, prev_strat, _prev_score, prev_price = recent_buys_block[0]
                         prev_px = float(prev_price or 0.0)
@@ -417,7 +428,7 @@ def _apply_cross_day_whipsaw_guard(
                 if (
                     sig.direction == "SELL"
                     and sell_dedup_days > 0
-                    and sig.strategy in {"kdj_cross", "bollinger_reversal"}
+                    and sig.strategy in {"kdj_cross", "bollinger_reversal", "momentum_rotation"}
                 ):
                     recent_sells = [r for r in prev_sells if str(r[0]) >= min_sell_dt]
                     valid_prev = [r for r in recent_sells if float(r[3] or 0.0) > 0]
@@ -472,7 +483,7 @@ def scan_signals(universe: list = None, strategy_names: list = None,
         Signal列表，按score降序排列
     """
     if not end_date:
-        end_date = datetime.now().strftime("%Y%m%d")
+        end_date = beijing_now().strftime("%Y%m%d")
     if respect_market_regime is None:
         respect_market_regime = SCANNER_BEAR_BLOCK_TREND_BUY
 
@@ -722,11 +733,11 @@ def scan_signals(universe: list = None, strategy_names: list = None,
             if clean_pairs and strategy_names:
                 with get_conn() as conn:
                     s_ph = ",".join("?" * len(strategy_names))
-                    for b_dt, code in sorted(clean_pairs):
-                        conn.execute(
-                            f"DELETE FROM signal WHERE trade_date = ? AND ts_code = ? AND strategy IN ({s_ph})",
-                            [b_dt, code] + list(strategy_names),
-                        )
+                    strat_list = list(strategy_names)
+                    conn.executemany(
+                        f"DELETE FROM signal WHERE trade_date = ? AND ts_code = ? AND strategy IN ({s_ph})",
+                        [(b_dt, code, *strat_list) for b_dt, code in sorted(clean_pairs)],
+                    )
         except Exception as e:
             logger.debug(f"清理同日旧信号跳过: {e}")
         if all_signals:

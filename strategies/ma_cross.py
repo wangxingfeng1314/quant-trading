@@ -81,8 +81,13 @@ class MACrossStrategy(BaseStrategy):
                     price_ref=price,
                 ))
 
-            # 死叉: 快线从上方穿越慢线
-            elif (portfolio is None or has_position) and prev_fast >= prev_slow and curr_fast < curr_slow:
+            # 死叉: 快线从上方穿越慢线，并增加慢线未陡升或有效跌破慢线 1% 确认，降低震荡市洗盘卖飞
+            elif (
+                (portfolio is None or has_position)
+                and prev_fast >= prev_slow
+                and curr_fast < curr_slow
+                and (curr_slow <= prev_slow * 1.001 or price < curr_slow * 0.99)
+            ):
                 score = round(min(0.5 + (1 - curr_fast / curr_slow) * 10, 1.0), 2)
                 signals.append(Signal(
                     ts_code=ts_code,
@@ -91,7 +96,7 @@ class MACrossStrategy(BaseStrategy):
                     direction="SELL",
                     score=score,
                     reason=f"MA{self.fast_period}({curr_fast:.2f}) 下穿 "
-                           f"MA{self.slow_period}({curr_slow:.2f})，死叉",
+                           f"MA{self.slow_period}({curr_slow:.2f})，死叉确认",
                     price_ref=price,
                 ))
 

@@ -24,7 +24,7 @@ class RiskManager:
             "stop_loss_pct": -10.0,
             "trailing_stop_activation": 12.0,
             "trailing_stop_callback": 3.5,
-            "max_holding_days": 60,
+            "max_holding_days": 20,
             "max_holding_pnl_cap": 2.0,
             "enable_break_even": False,
             "atr_stop_mult": 3.5,

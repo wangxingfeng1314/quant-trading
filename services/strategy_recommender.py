@@ -11,6 +11,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+from core.config import beijing_now
 from data.storage import (
     get_daily, get_watchlist, get_instrument_list, update_watchlist_recommendation,
 )
@@ -189,7 +190,7 @@ def evaluate_stock_strategy(ts_code: str, name: str = "", industry: str = "",
     tag / reason 只引用测试段指标，杜绝「同一段数据既择优又展示业绩」。
     """
     if not end_date:
-        end_date = datetime.now().strftime("%Y%m%d")
+        end_date = beijing_now().strftime("%Y%m%d")
 
     df = preloaded_data[ts_code] if (preloaded_data and ts_code in preloaded_data) else get_daily(ts_code)
     # 若数据不足60日线，采用行业特征启发式推荐
@@ -422,7 +423,7 @@ def batch_update_watchlist_recommendations(force: bool = False,
         更新成功的标的数量
     """
     if not end_date:
-        end_date = datetime.now().strftime("%Y%m%d")
+        end_date = beijing_now().strftime("%Y%m%d")
     wl = get_watchlist()
     if wl.empty:
         return 0

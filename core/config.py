@@ -119,8 +119,8 @@ SCHEDULER_ENABLED = os.getenv("SCHEDULER_ENABLED", "true").lower() == "true"
 SCHEDULER_HOUR = int(os.getenv("SCHEDULER_HOUR", "15"))
 # 定时任务小时（24小时制，默认 15点）
 
-SCHEDULER_MINUTE = int(os.getenv("SCHEDULER_MINUTE", "10"))
-# 定时任务分钟（默认 10分）
+SCHEDULER_MINUTE = int(os.getenv("SCHEDULER_MINUTE", "35"))
+# 定时任务分钟（默认 35分，避开收盘后各大免费数据源未结算滞后窗口）
 
 PRICE_ALERT_INTERVAL_MINUTES = max(1, int(os.getenv("PRICE_ALERT_INTERVAL_MINUTES", "5")))
 # 盘中自选股/指数价位提醒轮询间隔（分钟，默认 5 分钟）

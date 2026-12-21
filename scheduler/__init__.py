@@ -18,7 +18,7 @@ from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
+from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR, EVENT_JOB_SUBMITTED
 
 from core.config import (
     SCHEDULER_ENABLED,
@@ -395,16 +395,31 @@ def start():
         replace_existing=True,
     )
 
-    # 添加执行结果监听
+    # 降低 APScheduler 执行器例行心跳日志级别，避免非交易时段每 5 分钟空跑刷屏
+    logging.getLogger("apscheduler.executors.default").setLevel(logging.WARNING)
+
+    # 添加执行结果监听（记录真实耗时秒数而非计划触发时间戳）
+    _job_started_at: dict[str, float] = {}
+
     def _job_listener(event):
-        if event.exception:
-            logger.error(f"任务 [{event.job_id}] 执行异常: {event.exception}")
+        job_id = getattr(event, "job_id", "")
+        code = getattr(event, "code", None)
+        if code == EVENT_JOB_SUBMITTED:
+            _job_started_at[job_id] = time.monotonic()
+            return
+        started = _job_started_at.pop(job_id, None)
+        elapsed_str = f"{max(0.0, time.monotonic() - started):.2f}s" if started is not None else "未知"
+        if getattr(event, "exception", None):
+            logger.error(f"任务 [{job_id}] 执行异常 (耗时 {elapsed_str}): {event.exception}")
+        elif job_id == "price_alert_intraday":
+            # 盘中巡检空闲时由 check_price_alerts_job 自行记录，避免非交易时段重复刷屏
+            logger.debug(f"任务 [{job_id}] 执行成功 (耗时 {elapsed_str})")
         else:
-            logger.info(f"任务 [{event.job_id}] 执行成功 (已耗时 {event.scheduled_run_time})")
+            logger.info(f"任务 [{job_id}] 执行成功 (耗时 {elapsed_str})")
 
     _scheduler.add_listener(
         _job_listener,
-        EVENT_JOB_EXECUTED | EVENT_JOB_ERROR,
+        EVENT_JOB_SUBMITTED | EVENT_JOB_EXECUTED | EVENT_JOB_ERROR,
     )
 
     _scheduler.start()

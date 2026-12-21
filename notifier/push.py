@@ -97,8 +97,10 @@ def _validate_webhook_config(url: str, channel: str, allow_custom_host: bool = F
         return ""
 
 
-def _post_webhook(url: str, channel: str, payload: dict = None, form: dict = None):
-    """统一 POST 出口：禁止自动跟随重定向（防止白名单域名 302 到内网）"""
+def _post_webhook(url: str, channel: str, payload: dict = None, form: dict = None, max_retries: int = 2):
+    """统一 POST 出口：禁止自动跟随重定向（防止白名单域名 302 到内网），并对超时/5xx 自动退避重试。"""
+    import time
+
     p = urlparse(url or "")
     if p.scheme != "https" or not p.netloc or p.username or p.password:
         logger.warning(f"{channel} Webhook URL 不合法，已拒绝请求: {_mask_url(url)}")
@@ -115,7 +117,25 @@ def _post_webhook(url: str, channel: str, payload: dict = None, form: dict = Non
         kwargs["json"] = payload
     if form is not None:
         kwargs["data"] = form
-    return requests.post(url, **kwargs)
+
+    attempts = max(1, int(max_retries) + 1)
+    for attempt in range(attempts):
+        try:
+            resp = requests.post(url, **kwargs)
+            status = getattr(resp, "status_code", 200)
+            if isinstance(status, int) and status >= 500 and attempt < attempts - 1:
+                wait_s = 0.8 * (2 ** attempt)
+                logger.warning(f"{channel} 服务端返回 HTTP {status}，{wait_s:.1f}s 后重试 ({attempt + 1}/{attempts - 1})")
+                time.sleep(wait_s)
+                continue
+            return resp
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            if attempt >= attempts - 1:
+                raise
+            wait_s = 0.8 * (2 ** attempt)
+            logger.warning(f"{channel} 网络请求异常({type(exc).__name__})，{wait_s:.1f}s 后重试 ({attempt + 1}/{attempts - 1})")
+            time.sleep(wait_s)
+    return None
 
 
 # 尝试从 .env 读取推送配置

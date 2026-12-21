@@ -73,7 +73,7 @@ def test_conditional_zombie_time_stop_and_diagnosis():
     from services.position_service import diagnose_position_action
 
     rm_kdj = RiskManager.for_strategy("kdj_cross", use_atr_stop=True)
-    assert rm_kdj.max_holding_days == 60
+    assert rm_kdj.max_holding_days == 20
     assert rm_kdj.max_holding_pnl_cap == 2.0
 
     rm_copy = clone_risk_manager(rm_kdj)
