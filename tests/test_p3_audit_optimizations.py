@@ -193,6 +193,8 @@ def test_scan_and_notify_does_not_mark_sent_on_scan_exception(monkeypatch):
     import scheduler
 
     sent = []
+    monkeypatch.setattr(scheduler, "is_trading_weekday", lambda *a, **kw: True)
+    monkeypatch.setattr(scheduler, "_has_today_market_data", lambda *a, **kw: True)
     monkeypatch.setattr("data.storage.notification_already_sent", lambda key: key in sent)
     monkeypatch.setattr("data.storage.mark_notification_sent", lambda key: sent.append(key))
     monkeypatch.setattr("data.storage.get_watchlist", lambda: pd.DataFrame([{"ts_code": "000001.SZ"}]))

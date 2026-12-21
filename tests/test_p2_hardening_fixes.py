@@ -202,6 +202,8 @@ def test_no_hardcoded_default_password():
 def test_scan_and_notify_is_idempotent(monkeypatch):
     import scheduler
     sent = []
+    monkeypatch.setattr(scheduler, "is_trading_weekday", lambda *a, **kw: True)
+    monkeypatch.setattr(scheduler, "_has_today_market_data", lambda *a, **kw: True)
     monkeypatch.setattr("data.storage.notification_already_sent", lambda key: key in sent)
     monkeypatch.setattr("data.storage.mark_notification_sent", lambda key: sent.append(key))
     monkeypatch.setattr("data.storage.get_watchlist", lambda: pd.DataFrame())

@@ -46,6 +46,40 @@ def get_active_job_elapsed() -> float:
     return max(0.0, time.monotonic() - started)
 
 
+def is_trading_weekday(now: datetime | None = None) -> bool:
+    """判断当前日期是否为周一至周五（排除周六、周日）。"""
+    cur = now or beijing_now()
+    return cur.weekday() < 5
+
+
+def _has_today_market_data(today_str: str | None = None) -> bool:
+    """检查本地行情库是否已包含今日新交易日数据（识别工作日内的法定节假日休市）。
+
+    若行情库完全为空（如单元测试空库场景），返回 True 以免误拦截；
+    否则只要指数或个股最新交易日 >= today_str 即认为今日开市。
+    """
+    from data.storage import get_conn, get_index_latest_date
+
+    target_day = today_str or beijing_now().strftime("%Y%m%d")
+    idx_latest = ""
+    stock_latest = ""
+    try:
+        idx_latest = get_index_latest_date() or ""
+    except Exception:
+        idx_latest = ""
+    try:
+        with get_conn() as conn:
+            row = conn.execute("SELECT MAX(trade_date) FROM daily_price").fetchone()
+            stock_latest = row[0] if row and row[0] else ""
+    except Exception:
+        stock_latest = ""
+
+    latest = max(idx_latest, stock_latest)
+    if not latest:
+        return True
+    return latest >= target_day
+
+
 def scan_and_notify(force: bool = False):
     """扫描自选股信号并推送通知（数据更新完成后调用）
 
@@ -66,7 +100,16 @@ def scan_and_notify(force: bool = False):
     from engine.scanner import scan_signals
     from notifier.push import notify_signals, notify_position_summary
 
-    job_key = f"scan_and_notify:{beijing_now().strftime('%Y%m%d')}"
+    today_str = beijing_now().strftime("%Y%m%d")
+    if not force:
+        if not is_trading_weekday():
+            logger.info("周末非交易日，跳过信号扫描与盘后推送")
+            return
+        if not _has_today_market_data(today_str):
+            logger.info(f"当前无今日（{today_str}）新交易日行情（休市日/法定节假日），跳过信号扫描与盘后推送")
+            return
+
+    job_key = f"scan_and_notify:{today_str}"
     if not force:
         try:
             if notification_already_sent(job_key):
@@ -184,6 +227,7 @@ def scan_and_notify(force: bool = False):
             use_realtime=True,
             allow_daily_fallback=True,
             source_label="盘后收盘兜底",
+            require_today_quote=(not force),
         )
         if pa_res.get("triggered_count", 0) > 0:
             logger.info(f"盘后价位提醒完成: 命中 {pa_res['triggered_count']} 只标的 (pushed={pa_res['pushed']})")
@@ -198,15 +242,20 @@ def scan_and_notify(force: bool = False):
             logger.warning(f"登记推送幂等标记失败（不影响本次推送）: {e}")
 
 
-def update_data_job():
+def update_data_job(force: bool = False):
     """执行数据更新任务（由 APScheduler 定时触发）
 
     完整流程:
-      1. 尝试获取更新锁（防与 Windows 计划任务冲突）
-      2. 增量更新数据（日线 + 指数）
-      3. 扫描自选股信号 + 推送通知（复用 scan_and_notify）
+      1. 检查是否处于工作日（非周末）
+      2. 尝试获取更新锁（防与 Windows 计划任务冲突）
+      3. 增量更新数据（日线 + 指数）
+      4. 确认存在当日新行情（过滤法定节假日休市）后，扫描自选股信号 + 推送通知
     """
     global _active_job_started_at
+    if not force and not is_trading_weekday():
+        logger.info("周末非交易日，跳过定时数据更新与推送")
+        return
+
     _active_job_started_at = time.monotonic()
     logger.info("=" * 50)
     logger.info("定时任务触发：开始增量更新数据...")
@@ -226,6 +275,10 @@ def update_data_job():
             run_update(days=5, watchlist=True)
             logger.info("定时任务完成：数据更新成功")
 
+            if not force and not _has_today_market_data():
+                logger.info("今日无最新交易日行情（法定节假日/休市），跳过后续信号扫描与盘后推送")
+                return
+
             # ---------- Step 1.5: 自动补齐缺失估值缓存与新增自选推荐策略 ----------
             try:
                 from services.valuation_service import refresh_watchlist_valuations_if_stale
@@ -236,7 +289,7 @@ def update_data_job():
                 logger.warning(f"定时估值/策略标签自动补齐跳过: {sync_err}")
 
             # ---------- Step 2: 扫描信号 + 推送通知 ----------
-            scan_and_notify()
+            scan_and_notify(force=force)
 
     except Exception as e:
         logger.error(f"定时任务失败: {e}", exc_info=True)
@@ -248,7 +301,7 @@ def update_data_job():
 def is_intraday_trading_window(now: datetime | None = None) -> bool:
     """判断当前是否处于 A 股周一至周五盘中交易监测时段（09:30~11:32, 13:00~15:05，北京时间）。"""
     cur = now or beijing_now()
-    if cur.weekday() >= 5:
+    if not is_trading_weekday(cur):
         return False
     hhmm = cur.hour * 100 + cur.minute
     return (930 <= hhmm <= 1132) or (1300 <= hhmm <= 1505)
@@ -316,10 +369,11 @@ def start():
         },
     )
 
-    # 注册每日数据更新任务
+    # 注册每日数据更新任务（仅限周一至周五，周末不触发）
     _scheduler.add_job(
         update_data_job,
         trigger=CronTrigger(
+            day_of_week="mon-fri",
             hour=SCHEDULER_HOUR,
             minute=SCHEDULER_MINUTE,
             timezone="Asia/Shanghai",
@@ -355,7 +409,7 @@ def start():
 
     _scheduler.start()
     logger.info(
-        f"定时调度器已启动，每日 {SCHEDULER_HOUR:02d}:{SCHEDULER_MINUTE:02d} 执行数据更新"
+        f"定时调度器已启动，交易日（周一至周五）{SCHEDULER_HOUR:02d}:{SCHEDULER_MINUTE:02d} 执行数据更新"
     )
 
 

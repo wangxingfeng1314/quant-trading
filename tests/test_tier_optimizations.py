@@ -1303,7 +1303,9 @@ def test_scheduler_scan_and_notify_isolated_exceptions(monkeypatch):
     # mock notify_position_summary 正常执行
     mock_pos_summary = MagicMock(return_value=True)
     monkeypatch.setattr("notifier.push.notify_position_summary", mock_pos_summary)
-    # 本用例验证异常隔离，屏蔽当日推送幂等标记（幂等行为另有专项测试）
+    # 本用例验证异常隔离，屏蔽当日推送幂等标记与交易日校验
+    monkeypatch.setattr(scheduler, "is_trading_weekday", lambda *a, **kw: True)
+    monkeypatch.setattr(scheduler, "_has_today_market_data", lambda *a, **kw: True)
     monkeypatch.setattr("data.storage.notification_already_sent", lambda key: False)
     monkeypatch.setattr("data.storage.mark_notification_sent", lambda key: None)
 

@@ -346,6 +346,7 @@ def test_scheduler_watchdog_stalled_detection(tmp_path, monkeypatch):
     import scripts.init_data as init_data
     import data.storage as storage
 
+    monkeypatch.setattr(scheduler, "is_trading_weekday", lambda *a, **kw: True)
     monkeypatch.setattr(init_data, "run_update", lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
     monkeypatch.setattr(storage, "update_lock", lambda **kw: _NullCtx())
 

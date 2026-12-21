@@ -344,6 +344,8 @@ def test_scheduler_update_data_job_calls_run_update_and_scan(monkeypatch):
         calls.append("lock")
         yield True
 
+    monkeypatch.setattr(scheduler, "is_trading_weekday", lambda *a, **kw: True)
+    monkeypatch.setattr(scheduler, "_has_today_market_data", lambda *a, **kw: True)
     monkeypatch.setattr(storage, "update_lock", _fake_lock)
     monkeypatch.setattr(init_data, "run_update", lambda **kw: calls.append(("run_update", kw)))
     monkeypatch.setattr(scheduler, "scan_and_notify", lambda **kw: calls.append("scan_and_notify"))
@@ -604,3 +606,117 @@ def test_save_daily_preserves_3_decimals_for_etf_and_2_for_stock(monkeypatch, tm
     assert float(df_etf.iloc[0]["close"]) == 3.958
     assert float(df_etf.iloc[0]["open"]) == 3.942
     assert float(df_stk.iloc[0]["close"]) == 12.61
+
+
+def test_scheduler_daily_update_cron_skips_weekends(monkeypatch, tmp_path):
+    """验证 daily_data_update CronTrigger 仅在周一至周五触发，自动跳过周六周日。"""
+    from datetime import datetime, timezone, timedelta
+    import scheduler
+
+    added_jobs = []
+
+    class FakeScheduler:
+        running = True
+
+        def __init__(self, **kwargs):
+            pass
+
+        def add_job(self, fn, trigger=None, id=None, **kwargs):
+            added_jobs.append((id, fn, trigger))
+
+        def add_listener(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def shutdown(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(scheduler, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(scheduler, "BackgroundScheduler", FakeScheduler)
+    monkeypatch.setattr(scheduler, "SCHEDULER_ENABLED", True)
+    monkeypatch.setattr(scheduler, "SCHEDULER_HOUR", 15)
+    monkeypatch.setattr(scheduler, "SCHEDULER_MINUTE", 10)
+    scheduler.start()
+    try:
+        triggers = {jid: trig for jid, _, trig in added_jobs}
+        trig = triggers["daily_data_update"]
+        cst = timezone(timedelta(hours=8))
+        # 周五 16:00 之后的下一次触发必须跳过周六 12-19 与周日 12-20，落在周一 12-21 15:10
+        fri_after = datetime(2026, 12, 18, 16, 0, tzinfo=cst)
+        next_fire = trig.get_next_fire_time(None, fri_after)
+        assert next_fire is not None
+        assert (next_fire.year, next_fire.month, next_fire.day, next_fire.hour, next_fire.minute) == (2026, 12, 21, 15, 10)
+    finally:
+        scheduler.stop()
+
+
+def test_scheduler_skips_weekend_and_holiday_and_passes_require_today_quote(monkeypatch, tmp_path):
+    """验证周六日直接拦截、工作日法定节假日无当日新行情时跳过扫描推送、交易日盘后兜底开启 require_today_quote。"""
+    from contextlib import contextmanager
+    from datetime import datetime, timezone, timedelta
+    import scheduler
+    import scripts.init_data as init_data
+    import services.alert_service as alert_svc
+    import notifier.push as push_mod
+
+    storage = _use_temp_db(monkeypatch, tmp_path, filename="holiday_guard.db")
+    # 库内只有周五 20261218 收盘数据
+    storage.save_index_daily(pd.DataFrame([
+        {"ts_code": "000001.SH", "trade_date": "20261218", "open": 3300, "high": 3310, "low": 3290, "close": 3305, "volume": 1e9, "amount": 1e11, "pct_chg": 0.1},
+    ]))
+
+    cst = timezone(timedelta(hours=8))
+    calls = {"run_update": 0, "notify_pos": 0, "price_alert_kwargs": []}
+
+    @contextmanager
+    def _fake_lock(**kw):
+        yield True
+
+    monkeypatch.setattr(storage, "update_lock", _fake_lock)
+    monkeypatch.setattr(init_data, "run_update", lambda **kw: calls.__setitem__("run_update", calls["run_update"] + 1))
+    monkeypatch.setattr(push_mod, "notify_position_summary", lambda: calls.__setitem__("notify_pos", calls["notify_pos"] + 1) or False)
+    monkeypatch.setattr(
+        alert_svc,
+        "check_and_notify_price_alerts",
+        lambda **kw: calls["price_alert_kwargs"].append(kw) or {"triggered_count": 0, "pushed": False},
+    )
+    import services.valuation_service as vs
+    import services.strategy_recommender as sr
+    monkeypatch.setattr(vs, "refresh_watchlist_valuations_if_stale", lambda **kw: 0)
+    monkeypatch.setattr(sr, "batch_update_watchlist_recommendations", lambda **kw: 0)
+
+    # 1. 周六 2026-12-19 & 周日 2026-12-20：既不更新也不扫描推送
+    for day in (19, 20):
+        monkeypatch.setattr(scheduler, "beijing_now", lambda d=day: datetime(2026, 12, d, 15, 10, tzinfo=cst))
+        scheduler.update_data_job()
+        scheduler.scan_and_notify()
+    assert calls["run_update"] == 0
+    assert calls["notify_pos"] == 0
+    assert calls["price_alert_kwargs"] == []
+
+    # 2. 工作日（周一 2026-12-21）但遇法定节假日休市（库内最新仍为 20261218 < 20261221）：
+    # update_data_job 只拉取确认无新数据后即停止，绝不推送；scan_and_notify 直接跳过
+    monkeypatch.setattr(scheduler, "beijing_now", lambda: datetime(2026, 12, 21, 15, 10, tzinfo=cst))
+    scheduler.update_data_job()
+    scheduler.scan_and_notify()
+    assert calls["run_update"] == 1
+    assert calls["notify_pos"] == 0
+    assert calls["price_alert_kwargs"] == []
+
+    # 3. 正常开市交易日（周一 2026-12-21 写入当日 K 线后）：完整推送且盘后兜底传 require_today_quote=True
+    storage.save_index_daily(pd.DataFrame([
+        {"ts_code": "000001.SH", "trade_date": "20261221", "open": 3305, "high": 3320, "low": 3300, "close": 3315, "volume": 1e9, "amount": 1e11, "pct_chg": 0.3},
+    ]))
+    scheduler.update_data_job()
+    assert calls["run_update"] == 2
+    assert calls["notify_pos"] == 1
+    assert len(calls["price_alert_kwargs"]) == 1
+    assert calls["price_alert_kwargs"][0]["require_today_quote"] is True
+
+    # 4. 手动 force=True 在周末仍可强制执行
+    monkeypatch.setattr(scheduler, "beijing_now", lambda: datetime(2026, 12, 19, 15, 10, tzinfo=cst))
+    scheduler.scan_and_notify(force=True)
+    assert calls["notify_pos"] == 2
+    assert calls["price_alert_kwargs"][1]["require_today_quote"] is False
