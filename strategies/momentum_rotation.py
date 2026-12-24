@@ -278,7 +278,7 @@ class MomentumRotationStrategy(BaseStrategy):
                         direction="SELL",
                         score=sell_score,
                         reason=(
-                            f"动量走弱调出: {self.lookback}日跌{snap['mom'] * 100:+.1f}%，"
+                            f"动量走弱调出: {self.lookback}日{'涨' if snap['mom'] >= 0 else '跌'}{abs(snap['mom']) * 100:.1f}%，"
                             f"复合动量{snap['comp_mom'] * 100:+.1f}%且位于MA{self.ma_filter_period}({format_price(snap['ma'], ts_code, prefix='')})下方"
                         ),
                         price_ref=snap["close"],

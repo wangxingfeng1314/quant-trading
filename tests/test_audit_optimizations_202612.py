@@ -409,3 +409,65 @@ def test_should_force_refresh_recommendations_friday_only():
     assert scheduler.should_force_refresh_recommendations(datetime(2026, 12, 25, 15, 35)) is True
     assert scheduler.should_force_refresh_recommendations(datetime(2026, 12, 26, 15, 35)) is False
     assert scheduler.should_force_refresh_recommendations(datetime(2026, 12, 21, 15, 35)) is False
+
+
+def test_tickflow_sliding_window_limiter_and_retry_after(monkeypatch):
+    import data.fetcher as fetcher
+
+    fake_clock = {"t": 100.0}
+    slept = []
+    monkeypatch.setattr(fetcher.time, "monotonic", lambda: fake_clock["t"])
+    monkeypatch.setattr(fetcher.time, "sleep", lambda s: (slept.append(s), fake_clock.__setitem__("t", fake_clock["t"] + s)))
+
+    lim = fetcher._SlidingWindowRateLimiter(max_calls=2, window_seconds=60.0)
+    assert lim.acquire() == 0.0
+    assert lim.acquire() == 0.0
+    waited = lim.acquire()
+    assert waited >= 60.0
+    assert len(slept) == 1
+
+    assert fetcher._tickflow_retry_after(SimpleNamespace(headers={"Retry-After": "12"})) == 12.0
+    assert fetcher._tickflow_retry_after(SimpleNamespace(headers={"Retry-After": "999"})) == 62.0
+    assert fetcher._tickflow_retry_after(SimpleNamespace(headers={})) == 30.0
+
+
+def test_momentum_rotation_sell_reason_direction_wording():
+    from strategies.momentum_rotation import MomentumRotationStrategy
+
+    # 65 日序列：60 日高位 12.0，近 20 日均价约 8.45；末日 8.02 低于 MA20*0.99 且 20 日涨 +0.9%，复合动量仍为负
+    c = np.concatenate([
+        np.full(44, 12.0),
+        np.array([7.95]),
+        np.full(19, 8.50),
+        np.array([8.02]),
+    ])
+    strat = MomentumRotationStrategy(lookback=20, long_lookback=60, long_weight=0.5, top_k=1, ma_filter_period=20)
+    sigs = strat.on_bar("20261223", {"510310.SH": _make_df(c)}, portfolio=None)
+    sells = [s for s in sigs if s.direction == "SELL"]
+    assert len(sells) == 1
+    assert "20日涨" in sells[0].reason
+    assert "20日跌+" not in sells[0].reason
+
+
+def test_recommender_preserves_zero_profit_factor(monkeypatch):
+    import services.strategy_recommender as sr
+
+    fake_res = SimpleNamespace(
+        total_return=-5.0, win_rate=0.0, trade_count=4, sell_count=2,
+        max_drawdown=8.0, sharpe_ratio=-1.2, profit_factor=0.0,
+        equity_curve=[], trades=[],
+    )
+
+    class FakeBT:
+        def __init__(self, *a, **kw):
+            pass
+        def run(self, save=False):
+            return fake_res
+
+    monkeypatch.setattr(sr, "Backtester", FakeBT)
+    monkeypatch.setattr(sr, "preload_backtest_data", lambda *a, **kw: None)
+    df = _make_df(np.linspace(10.0, 11.0, 120), start="2023-01-01")
+    df["ts_code"] = "600019.SH"
+    monkeypatch.setattr(sr, "get_daily", lambda code: df)
+    out = sr.evaluate_stock_strategy("600019.SH", start_date="2023-01-01", end_date="2024-01-01")
+    assert out["oos_profit_factor"] == 0.0

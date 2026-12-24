@@ -160,6 +160,67 @@ def _rate_limit():
         _rate_limit.bucket.consume(1)
 
 
+class _SlidingWindowRateLimiter:
+    """线程安全的滑动窗口限频器（适配 TickFlow 等按分钟计额接口）。"""
+
+    def __init__(self, max_calls: int = 9, window_seconds: float = 61.0):
+        from collections import deque
+
+        self.max_calls = max(1, int(max_calls))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self._timestamps = deque()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> float:
+        """获取一个调用配额，超限时阻塞等待窗口滑出并返回实际等待秒数。"""
+        waited = 0.0
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                while self._timestamps and (now - self._timestamps[0]) >= self.window_seconds:
+                    self._timestamps.popleft()
+                if len(self._timestamps) < self.max_calls:
+                    self._timestamps.append(now)
+                    return waited
+                wait = self.window_seconds - (now - self._timestamps[0]) + 0.2
+            if wait > 5.0:
+                logger.info(f"TickFlow 滑动窗口限频保护: 等待 {wait:.1f}s 后继续")
+            time.sleep(max(0.05, wait))
+            waited += max(0.05, wait)
+
+
+def _get_tickflow_rpm() -> int:
+    import os
+
+    raw = os.getenv("TICKFLOW_RPM", "9").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 9
+
+
+_tickflow_limiter = _SlidingWindowRateLimiter(max_calls=_get_tickflow_rpm(), window_seconds=61.0)
+
+
+def _tickflow_rate_limit():
+    """在每次 TickFlow HTTP 请求前获取滑动窗口配额，避免触发每分钟限流。"""
+    _tickflow_limiter.acquire()
+
+
+def _tickflow_retry_after(resp) -> float:
+    """从 TickFlow 429 响应头解析 Retry-After（秒），安全裁剪到 [5, 62]s。"""
+    raw = ""
+    try:
+        raw = str((getattr(resp, "headers", None) or {}).get("Retry-After", "")).strip()
+    except Exception:
+        raw = ""
+    try:
+        val = float(raw) if raw else 30.0
+    except ValueError:
+        val = 30.0
+    return min(62.0, max(5.0, val))
+
+
 class _TokenBucket:
     """令牌桶限速器
 
@@ -266,6 +327,7 @@ def _fetch_stock_list_tickflow() -> pd.DataFrame:
         all_rows = []
         # 沪深京三个交易所的股票
         for exchange in ("SH", "SZ", "BJ"):
+            _tickflow_rate_limit()
             url = f"{TICKFLOW_BASE_URL.rstrip('/')}/v1/exchanges/{exchange}/instruments"
             resp = requests.get(
                 url,
@@ -380,6 +442,7 @@ def fetch_etf_list() -> pd.DataFrame:
     try:
         all_rows = []
         for exchange in ("SH", "SZ", "BJ"):
+            _tickflow_rate_limit()
             url = f"{TICKFLOW_BASE_URL.rstrip('/')}/v1/exchanges/{exchange}/instruments"
             resp = requests.get(
                 url,
@@ -786,6 +849,7 @@ def _fetch_daily_tickflow(ts_code: str, start_date: str,
                               tzinfo=tz).timestamp() * 1000) - 1   # 结束日 23:59:59.999
 
             # ---------- 调用 TickFlow API ----------
+            _tickflow_rate_limit()
             url = f"{TICKFLOW_BASE_URL.rstrip('/')}/v1/klines"
             resp = requests.get(
                 url,
@@ -800,6 +864,11 @@ def _fetch_daily_tickflow(ts_code: str, start_date: str,
                 headers={"x-api-key": TICKFLOW_API_KEY},
                 timeout=(5, 10),
             )
+            if getattr(resp, "status_code", 200) == 429 and attempt < MAX_TICKFLOW_RETRIES:
+                wait_429 = _tickflow_retry_after(resp)
+                logger.warning(f"{ts_code} TickFlow 触发 429 限流，等待 {wait_429:.1f}s 后重试")
+                time.sleep(wait_429)
+                continue
             resp.raise_for_status()             # 非 2xx 抛异常（含 429 限流）
 
             payload = resp.json()
@@ -1291,6 +1360,7 @@ def _fetch_index_daily_tickflow(index_code: str, start_date: str = "",
                     tzinfo=tz).timestamp() * 1000) - 1
 
         # ---------- 调用 TickFlow API ----------
+        _tickflow_rate_limit()
         url = f"{TICKFLOW_BASE_URL.rstrip('/')}/v1/klines"
         resp = requests.get(
             url,
@@ -1298,6 +1368,17 @@ def _fetch_index_daily_tickflow(index_code: str, start_date: str = "",
             headers={"x-api-key": TICKFLOW_API_KEY},
             timeout=(5, 10),
         )
+        if getattr(resp, "status_code", 200) == 429:
+            wait_429 = _tickflow_retry_after(resp)
+            logger.warning(f"指数 {index_code} TickFlow 触发 429 限流，等待 {wait_429:.1f}s 后重试")
+            time.sleep(wait_429)
+            _tickflow_rate_limit()
+            resp = requests.get(
+                url,
+                params=params,
+                headers={"x-api-key": TICKFLOW_API_KEY},
+                timeout=(5, 10),
+            )
         resp.raise_for_status()          # 非 2xx 抛异常（含 429 限流）
 
         data = resp.json().get("data") or {}
@@ -1563,8 +1644,8 @@ def update_all_indices(start_date: str = "", end_date: str = "") -> int:
     from data.storage import save_index_daily
 
     if not end_date:
-        from datetime import datetime
-        end_date = datetime.now().strftime("%Y%m%d")         # 默认到今天
+        from core.config import beijing_now
+        end_date = beijing_now().strftime("%Y%m%d")          # 默认到北京时间今天
 
     total = 0
     for code in INDEX_CODES:                                 # 遍历三大指数

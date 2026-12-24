@@ -294,7 +294,8 @@ def evaluate_stock_strategy(ts_code: str, name: str = "", industry: str = "",
         )
         res = bt.run(save=False)
         has_pf = hasattr(res, "profit_factor")
-        pf_val = float(getattr(res, "profit_factor", 1.0) or 1.0)
+        raw_pf = getattr(res, "profit_factor", None)
+        pf_val = 1.0 if raw_pf is None else float(raw_pf)
         full_m = {
             "total_return": float(res.total_return),
             "win_rate": float(res.win_rate),
