@@ -1388,77 +1388,165 @@ def _fetch_index_daily_baostock(index_code: str, start_date: str = "",
         return pd.DataFrame()
 
 
+def _fetch_index_daily_tencent(index_code: str, start_date: str = "",
+                               end_date: str = "") -> pd.DataFrame:
+    """腾讯行情接口获取指数当日最新日线（第四级轻量兜底，含已收盘当日柱）。"""
+    try:
+        quotes = fetch_realtime_quotes([index_code], timeout=5.0)
+        q = quotes.get(str(index_code).strip().upper())
+        if not q:
+            return pd.DataFrame()
+        q_time = str(q.get("quote_time") or "").strip()
+        q_date = "".join(ch for ch in q_time if ch.isdigit())[:8]
+        if len(q_date) != 8:
+            return pd.DataFrame()
+        if start_date and q_date < start_date:
+            return pd.DataFrame()
+        if end_date and q_date > end_date:
+            return pd.DataFrame()
+
+        close_px = float(q.get("price") or 0.0)
+        open_px = float(q.get("open") or close_px)
+        high_px = float(q.get("high") or max(open_px, close_px))
+        low_px = float(q.get("low") or min(open_px, close_px))
+        pct_chg = float(q.get("pct_chg") or 0.0)
+        # 腾讯指数成交量单位为手，换算为股(×100)与 AKShare/Baostock index_daily 口径对齐
+        vol_shares = float(q.get("volume") or 0.0) * 100.0
+        if close_px <= 0:
+            return pd.DataFrame()
+
+        cols = ["ts_code", "trade_date", "open", "high", "low", "close", "volume", "pct_chg"]
+        df = pd.DataFrame([{
+            "ts_code": index_code,
+            "trade_date": q_date,
+            "open": open_px,
+            "high": high_px,
+            "low": low_px,
+            "close": close_px,
+            "volume": vol_shares,
+            "pct_chg": pct_chg,
+        }], columns=cols)
+        logger.info(f"指数 {index_code} 腾讯行情 ✓ (1条, {q_date})")
+        return df
+    except Exception as e:
+        logger.debug(f"指数 {index_code} 腾讯行情失败: {e}")
+        return pd.DataFrame()
+
+
+def _merge_index_frames(base_df: pd.DataFrame, extra_df: pd.DataFrame) -> pd.DataFrame:
+    """合并两段指数日线并按 trade_date 去重升序排列（后者覆盖同日旧值）。"""
+    if base_df is None or base_df.empty:
+        return extra_df if extra_df is not None else pd.DataFrame()
+    if extra_df is None or extra_df.empty:
+        return base_df
+    merged = pd.concat([base_df, extra_df], ignore_index=True)
+    merged = merged.drop_duplicates(subset=["trade_date"], keep="last")
+    return merged.sort_values("trade_date").reset_index(drop=True)
+
+
 def fetch_index_daily(index_code: str, start_date: str = "",
                       end_date: str = "") -> pd.DataFrame:
-    """获取大盘指数日线数据，多源级联
+    """获取大盘指数日线数据，多源级联（含熔断跳过与陈旧数据自动继续回退）
 
-    优先级: TickFlow → AKShare → Baostock
-    内置重试（AKShare 路径保留 2 次重试）。
-
-    参数:
-        index_code: 指数代码，如 "000001.SH"
-        start_date: 起始日期 "YYYYMMDD"（空=全部）
-        end_date:   结束日期 "YYYYMMDD"（空=全部）
-
-    返回:
-        DataFrame 列: ts_code, trade_date, open, high, low, close, volume, pct_chg
+    优先级: TickFlow → AKShare（熔断时跳过）→ Baostock → 腾讯当日快照
+    若某源返回非空但最新日期早于 end_date（如 AKShare 盘后滞后停在前一日），
+    则保留已有数据并继续尝试下一备用源，避免拿旧指数当今日收盘写入库。
     """
+    best_df = pd.DataFrame()
+
+    def _max_dt(d: pd.DataFrame) -> str:
+        if d is None or d.empty or "trade_date" not in d.columns:
+            return ""
+        return str(d["trade_date"].astype(str).max())
+
+    def _is_fresh(d: pd.DataFrame) -> bool:
+        if d is None or d.empty:
+            return False
+        if not end_date:
+            return True
+        return _max_dt(d) >= str(end_date)
+
     # ---------- 方案1: TickFlow（主力数据源）----------
     df = _fetch_index_daily_tickflow(index_code, start_date, end_date)
-    if not df.empty:
-        return df
+    if df is not None and not df.empty:
+        if _is_fresh(df):
+            return df
+        best_df = _merge_index_frames(best_df, df)
+        logger.warning(f"指数 {index_code} TickFlow 数据滞后({_max_dt(df)} < {end_date})，继续尝试备用源...")
 
-    # ---------- 方案2: AKShare（备用数据源）----------
-    MAX_INDEX_RETRIES = 2
-    for attempt in range(1, MAX_INDEX_RETRIES + 1):
-        try:
-            import akshare as ak
-            parts = index_code.split(".")
-            market = parts[1].lower()
-            symbol = parts[0]
-            ak_code = f"{market}{symbol}"
+    # ---------- 方案2: AKShare（备用数据源，尊重熔断器）----------
+    if _is_akshare_circuit_open():
+        logger.warning(f"指数 {index_code} 跳过 AKShare（熔断中），切换 Baostock/腾讯补拉")
+    else:
+        MAX_INDEX_RETRIES = 2
+        for attempt in range(1, MAX_INDEX_RETRIES + 1):
+            try:
+                import akshare as ak
+                parts = index_code.split(".")
+                market = parts[1].lower()
+                symbol = parts[0]
+                ak_code = f"{market}{symbol}"
 
-            if attempt > 1:
-                wait = 2.0 + random.uniform(0, 2)
-                logger.debug(f"指数 {index_code} 第{attempt}次重试，等待{wait:.1f}s")
-                time.sleep(wait)
+                if attempt > 1:
+                    wait = 2.0 + random.uniform(0, 2)
+                    logger.debug(f"指数 {index_code} 第{attempt}次重试，等待{wait:.1f}s")
+                    time.sleep(wait)
 
-            df = call_akshare(ak.stock_zh_index_daily, symbol=ak_code)
-            if df is None or df.empty:
+                df = call_akshare(ak.stock_zh_index_daily, symbol=ak_code)
+                if df is None or df.empty:
+                    if attempt < MAX_INDEX_RETRIES:
+                        continue
+                    break
+
+                df = df.rename(columns={
+                    "date": "trade_date", "open": "open", "high": "high",
+                    "low": "low", "close": "close", "volume": "volume",
+                })
+                df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y%m%d")
+                df["ts_code"] = index_code
+                df["pct_chg"] = (df["close"].pct_change() * 100).fillna(0.0)
+
+                cols = ["ts_code", "trade_date", "open", "high", "low", "close",
+                        "volume", "pct_chg"]
+                df = df[cols].sort_values("trade_date").reset_index(drop=True)
+
+                if start_date:
+                    df = df[df["trade_date"] >= start_date]
+                if end_date:
+                    df = df[df["trade_date"] <= end_date]
+
+                if df.empty:
+                    break
+                logger.info(f"指数 {index_code} AKShare ✓ ({len(df)}条)")
+                if _is_fresh(df):
+                    return _merge_index_frames(best_df, df) if not best_df.empty else df
+                best_df = _merge_index_frames(best_df, df)
+                if end_date:
+                    logger.warning(f"指数 {index_code} AKShare 数据滞后({_max_dt(df)} < {end_date})，继续尝试 Baostock/腾讯...")
+                break
+            except Exception as e:
+                logger.warning(f"获取指数 {index_code} 第{attempt}次失败: {e}")
                 if attempt < MAX_INDEX_RETRIES:
                     continue
-                break
 
-            df = df.rename(columns={
-                "date": "trade_date", "open": "open", "high": "high",
-                "low": "low", "close": "close", "volume": "volume",
-            })
-            df["trade_date"] = pd.to_datetime(df["trade_date"]).dt.strftime("%Y%m%d")
-            df["ts_code"] = index_code
-            df["pct_chg"] = (df["close"].pct_change() * 100).fillna(0.0)
-
-            cols = ["ts_code", "trade_date", "open", "high", "low", "close",
-                    "volume", "pct_chg"]
-            df = df[cols].sort_values("trade_date").reset_index(drop=True)
-
-            if start_date:
-                df = df[df["trade_date"] >= start_date]
-            if end_date:
-                df = df[df["trade_date"] <= end_date]
-
-            logger.info(f"指数 {index_code} AKShare ✓ ({len(df)}条)")
-            return df
-        except Exception as e:
-            logger.warning(f"获取指数 {index_code} 第{attempt}次失败: {e}")
-            if attempt < MAX_INDEX_RETRIES:
-                continue
-
-    # ---------- 方案3: Baostock（兜底）----------
+    # ---------- 方案3: Baostock（第三级兜底）----------
     df_bs = _fetch_index_daily_baostock(index_code, start_date, end_date)
-    if not df_bs.empty:
-        return df_bs
+    if df_bs is not None and not df_bs.empty:
+        best_df = _merge_index_frames(best_df, df_bs)
+        if _is_fresh(best_df):
+            return best_df
+        if end_date:
+            logger.warning(f"指数 {index_code} Baostock 数据滞后({_max_dt(df_bs)} < {end_date})，尝试腾讯行情补齐当日...")
 
-    logger.error(f"指数 {index_code} 所有数据源均失败 (TickFlow→AKShare→Baostock)")
+    # ---------- 方案4: 腾讯当日快照（第四级轻量补齐）----------
+    df_tx = _fetch_index_daily_tencent(index_code, start_date, end_date)
+    if df_tx is not None and not df_tx.empty:
+        best_df = _merge_index_frames(best_df, df_tx)
+
+    if not best_df.empty:
+        return best_df
+
+    logger.error(f"指数 {index_code} 所有数据源均失败 (TickFlow→AKShare→Baostock→腾讯)")
     return pd.DataFrame()
 
 
@@ -1535,6 +1623,10 @@ def parse_tencent_quote_payload(text: str, tx_to_ts: dict[str, str]) -> dict[str
             low_px = float(parts[34]) if parts[34] else price
         except (TypeError, ValueError):
             continue
+        try:
+            vol_val = float(parts[6]) if (len(parts) > 6 and parts[6]) else 0.0
+        except (TypeError, ValueError):
+            vol_val = 0.0
         quotes[ts_code] = {
             "ts_code": ts_code,
             "name": str(parts[1]).strip(),
@@ -1543,6 +1635,7 @@ def parse_tencent_quote_payload(text: str, tx_to_ts: dict[str, str]) -> dict[str
             "open": open_px if open_px > 0 else price,
             "high": high_px if high_px > 0 else price,
             "low": low_px if low_px > 0 else price,
+            "volume": vol_val,
             "pct_chg": pct_chg,
             "quote_time": str(parts[30]).strip(),
             "is_realtime": True,

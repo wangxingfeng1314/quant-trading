@@ -310,9 +310,10 @@ def update_data(days: int = 30, watchlist: bool = False, progress_callback=None)
         if idx_rows:
             idx_max_map = {str(c): str(d or "") for c, d in idx_rows}
             top_idx_dt = max(idx_max_map.values())
+            expected_idx_dt = max(top_idx_dt, batch_latest) if batch_latest else top_idx_dt
             for idx_c, dt_v in idx_max_map.items():
-                if top_idx_dt and dt_v < top_idx_dt:
-                    logger.warning(f"指数 {idx_c} 数据滞后({dt_v} < {top_idx_dt})，尝试补拉...")
+                if expected_idx_dt and dt_v < expected_idx_dt:
+                    logger.warning(f"指数 {idx_c} 数据滞后({dt_v} < {expected_idx_dt})，尝试备用源补拉...")
                     df_idx = fetch_index_daily(idx_c, start_date, end_date)
                     if df_idx is not None and not df_idx.empty:
                         save_index_daily(df_idx)

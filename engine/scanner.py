@@ -77,6 +77,7 @@ def _scan_single_stock(
     strategy_instances: list,
     min_daily_amount: float = None,
     filter_suspended: bool = None,
+    cred_weights: dict = None,
 ) -> list:
     """扫描单只股票的所有策略信号（可作为并行任务单元）
 
@@ -132,8 +133,9 @@ def _scan_single_stock(
         return []
 
     # ---------- 策略可信度权重校准与同股多空冲突消解 ----------
-    from services.signal_service import get_strategy_credibility_weights
-    cred_weights = get_strategy_credibility_weights()
+    if cred_weights is None:
+        from services.signal_service import get_strategy_credibility_weights
+        cred_weights = get_strategy_credibility_weights()
     for sig in raw_signals:
         weight = cred_weights.get(sig.strategy, 1.0)
         sig.score = round(min(max(sig.score * weight, 0.10), 1.0), 2)
@@ -261,6 +263,7 @@ def _scan_cross_sectional(
     cross_strats: list,
     min_daily_amount: float = None,
     filter_suspended: bool = None,
+    cred_weights: dict = None,
 ) -> list:
     """运行横截面轮动类策略（需要同时观察全部候选标的面板进行强弱排名）。"""
     if not universe or not cross_strats:
@@ -303,8 +306,9 @@ def _scan_cross_sectional(
     if not panel_data:
         return []
 
-    from services.signal_service import get_strategy_credibility_weights
-    cred_weights = get_strategy_credibility_weights()
+    if cred_weights is None:
+        from services.signal_service import get_strategy_credibility_weights
+        cred_weights = get_strategy_credibility_weights()
     out_signals = []
     for strat in cross_strats:
         try:
@@ -555,6 +559,16 @@ def scan_signals(universe: list = None, strategy_names: list = None,
     single_strats = [s for s in strategy_instances if not getattr(s, "is_cross_sectional", False)]
     cross_strats = [s for s in strategy_instances if getattr(s, "is_cross_sectional", False)]
 
+    # 每次扫描只计算一次策略可信度权重，并在启用动态权重时输出 INFO 日志便于回溯
+    import os
+    from services.signal_service import get_strategy_credibility_weights
+    use_dyn_weights = os.getenv("SCANNER_DYNAMIC_WEIGHTS", "false").lower() in ("1", "true", "yes")
+    cred_weights = get_strategy_credibility_weights(use_dynamic=use_dyn_weights)
+    if use_dyn_weights:
+        logger.info(f"动态策略权重已应用: {cred_weights}")
+    else:
+        logger.debug(f"静态策略权重已应用: {cred_weights}")
+
     all_signals = []
 
     # 并行扫描（>= 50 只股票时启用并行）
@@ -567,7 +581,7 @@ def scan_signals(universe: list = None, strategy_names: list = None,
                 futures = {
                     executor.submit(
                         _scan_single_stock, ts_code, end_date, single_strats,
-                        min_daily_amount, filter_suspended,
+                        min_daily_amount, filter_suspended, cred_weights,
                     ): ts_code
                     for ts_code in universe
                 }
@@ -590,7 +604,7 @@ def scan_signals(universe: list = None, strategy_names: list = None,
             for i, ts_code in enumerate(universe):
                 sigs = _scan_single_stock(
                     ts_code, end_date, single_strats,
-                    min_daily_amount, filter_suspended,
+                    min_daily_amount, filter_suspended, cred_weights,
                 )
                 all_signals.extend(sigs)
 
@@ -604,6 +618,7 @@ def scan_signals(universe: list = None, strategy_names: list = None,
             universe, end_date, cross_strats,
             min_daily_amount=min_daily_amount,
             filter_suspended=filter_suspended,
+            cred_weights=cred_weights,
         )
         all_signals.extend(cross_sigs)
         if progress_callback and not single_strats:

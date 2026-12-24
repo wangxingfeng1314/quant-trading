@@ -298,3 +298,103 @@ def test_init_data_run_update_does_not_mutate_sys_argv(monkeypatch):
     init_data.run_update(days=7, watchlist=True)
     assert sys.argv == orig_argv
     assert called["days"] == 7 and called["watchlist"] is True
+
+
+def test_fetch_index_daily_skips_open_circuit_and_falls_back_on_stale(monkeypatch):
+    """AKShare 熔断时应直接跳过；AKShare 返回陈旧日期(< end_date)时应继续回退到 Baostock/腾讯。"""
+    import sys
+    import types
+    import data.fetcher as fetcher
+
+    ak_called = {"n": 0}
+    bs_called = {"n": 0}
+    tx_called = {"n": 0}
+
+    # 1. 熔断开启 -> 跳过 AKShare，走 Baostock 补齐
+    monkeypatch.setattr(fetcher, "_fetch_index_daily_tickflow", lambda *a, **kw: pd.DataFrame())
+    monkeypatch.setattr(fetcher, "_is_akshare_circuit_open", lambda: True)
+    fake_ak = types.SimpleNamespace(
+        stock_zh_index_daily=lambda **kw: ak_called.__setitem__("n", ak_called["n"] + 1) or pd.DataFrame()
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake_ak)
+    bs_df = pd.DataFrame([{
+        "ts_code": "000001.SH", "trade_date": "20261223",
+        "open": 3600.0, "high": 3610.0, "low": 3590.0, "close": 3595.0,
+        "volume": 39553563200.0, "pct_chg": -0.22,
+    }])
+    monkeypatch.setattr(fetcher, "_fetch_index_daily_baostock", lambda *a, **kw: bs_called.__setitem__("n", bs_called["n"] + 1) or bs_df)
+    monkeypatch.setattr(fetcher, "_fetch_index_daily_tencent", lambda *a, **kw: tx_called.__setitem__("n", tx_called["n"] + 1) or pd.DataFrame())
+
+    df1 = fetcher.fetch_index_daily("000001.SH", "20261220", "20261223")
+    assert ak_called["n"] == 0
+    assert bs_called["n"] == 1
+    assert df1["trade_date"].max() == "20261223"
+
+    # 2. AKShare 未熔断但仅返回陈旧数据(20261222 < 20261223) -> 继续回退 Baostock 与腾讯补齐
+    monkeypatch.setattr(fetcher, "_is_akshare_circuit_open", lambda: False)
+    stale_ak_df = pd.DataFrame([{
+        "date": "2026-12-22", "open": 3620.0, "high": 3628.0, "low": 3595.0, "close": 3603.0, "volume": 40939468900.0,
+    }])
+    monkeypatch.setitem(
+        sys.modules, "akshare",
+        types.SimpleNamespace(stock_zh_index_daily=lambda **kw: stale_ak_df.copy()),
+    )
+    monkeypatch.setattr(fetcher, "_fetch_index_daily_baostock", lambda *a, **kw: pd.DataFrame())
+    tx_df = pd.DataFrame([{
+        "ts_code": "000001.SH", "trade_date": "20261223",
+        "open": 3600.0, "high": 3610.0, "low": 3578.0, "close": 3578.63,
+        "volume": 33968354000.0, "pct_chg": -0.68,
+    }])
+    monkeypatch.setattr(fetcher, "_fetch_index_daily_tencent", lambda *a, **kw: tx_df.copy())
+
+    df2 = fetcher.fetch_index_daily("000001.SH", "20261220", "20261223")
+    assert df2["trade_date"].tolist() == ["20261222", "20261223"]
+    assert df2.iloc[-1]["close"] == pytest.approx(3578.63)
+
+
+def test_fetch_index_daily_tencent_parses_quote(monkeypatch):
+    import data.fetcher as fetcher
+
+    monkeypatch.setattr(fetcher, "fetch_realtime_quotes", lambda codes, timeout=5.0: {
+        "000300.SH": {
+            "ts_code": "000300.SH", "open": 3933.50, "high": 3936.96, "low": 3915.14,
+            "price": 3928.00, "volume": 112605665.0, "pct_chg": -0.04,
+            "quote_time": "20261223153500",
+        }
+    })
+    df = fetcher._fetch_index_daily_tencent("000300.SH", "20261220", "20261223")
+    assert len(df) == 1
+    assert df.iloc[0]["trade_date"] == "20261223"
+    assert df.iloc[0]["volume"] == pytest.approx(11260566500.0)
+    assert fetcher._fetch_index_daily_tencent("000300.SH", "20261220", "20261222").empty
+
+
+def test_scan_signals_logs_dynamic_weights_once(isolated_db, monkeypatch, caplog):
+    import logging
+    import engine.scanner as sc
+
+    st = isolated_db
+    dates = pd.bdate_range("2026-09-01", periods=70).strftime("%Y%m%d").tolist()
+    for code in ("600036.SH", "600900.SH"):
+        st.save_daily(pd.DataFrame({
+            "ts_code": code, "trade_date": dates,
+            "open": 30.0, "high": 30.5, "low": 29.5, "close": 30.0,
+            "volume": 100000.0, "amount": 3000000.0,
+        }))
+    monkeypatch.setenv("SCANNER_DYNAMIC_WEIGHTS", "true")
+    monkeypatch.setattr(
+        "services.signal_service.get_strategy_credibility_weights",
+        lambda use_dynamic=None: {"kdj_cross": 1.01, "ma_cross": 1.03},
+    )
+    with caplog.at_level(logging.INFO, logger="engine.scanner"):
+        sc.scan_signals(
+            universe=["600036.SH", "600900.SH"],
+            strategy_names=["kdj_cross"],
+            end_date=dates[-1],
+            save=False,
+            parallel=False,
+            anti_whipsaw=False,
+        )
+    hits = [r.message for r in caplog.records if "动态策略权重已应用:" in r.message]
+    assert len(hits) == 1
+    assert "kdj_cross" in hits[0]
