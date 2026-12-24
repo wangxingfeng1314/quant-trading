@@ -52,6 +52,12 @@ def is_trading_weekday(now: datetime | None = None) -> bool:
     return cur.weekday() < 5
 
 
+def should_force_refresh_recommendations(now: datetime | None = None) -> bool:
+    """每周五收盘后自动全量重估一次自选股推荐策略，其余工作日仅补齐新增缺失标签。"""
+    cur = now or beijing_now()
+    return cur.weekday() == 4
+
+
 def _has_today_market_data(today_str: str | None = None) -> bool:
     """检查本地行情库是否已包含今日新交易日数据（识别工作日内的法定节假日休市）。
 
@@ -284,7 +290,12 @@ def update_data_job(force: bool = False):
                 from services.valuation_service import refresh_watchlist_valuations_if_stale
                 from services.strategy_recommender import batch_update_watchlist_recommendations
                 refresh_watchlist_valuations_if_stale(max_age_days=7)
-                batch_update_watchlist_recommendations(force=False)
+                force_rec = should_force_refresh_recommendations()
+                if force_rec:
+                    logger.info("周五盘后定期全量重估自选股推荐策略标签...")
+                updated_rec = batch_update_watchlist_recommendations(force=force_rec)
+                if force_rec:
+                    logger.info(f"周五自选股推荐策略重估完成: 更新 {updated_rec} 只标的")
             except Exception as sync_err:
                 logger.warning(f"定时估值/策略标签自动补齐跳过: {sync_err}")
 

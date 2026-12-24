@@ -398,3 +398,14 @@ def test_scan_signals_logs_dynamic_weights_once(isolated_db, monkeypatch, caplog
     hits = [r.message for r in caplog.records if "动态策略权重已应用:" in r.message]
     assert len(hits) == 1
     assert "kdj_cross" in hits[0]
+
+
+def test_should_force_refresh_recommendations_friday_only():
+    from datetime import datetime
+    import scheduler
+
+    # 2026-12-25 is Friday; 2026-12-24 is Thursday; 2026-12-26 is Saturday
+    assert scheduler.should_force_refresh_recommendations(datetime(2026, 12, 24, 15, 35)) is False
+    assert scheduler.should_force_refresh_recommendations(datetime(2026, 12, 25, 15, 35)) is True
+    assert scheduler.should_force_refresh_recommendations(datetime(2026, 12, 26, 15, 35)) is False
+    assert scheduler.should_force_refresh_recommendations(datetime(2026, 12, 21, 15, 35)) is False
