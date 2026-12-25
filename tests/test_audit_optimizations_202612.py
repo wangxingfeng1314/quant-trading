@@ -138,16 +138,17 @@ def test_ma_cross_dead_cross_filters_steep_rising_slow_ma():
     assert len(sigs) == 1 and sigs[0].direction == "SELL"
 
 
-def test_post_webhook_retries_timeout_and_5xx(monkeypatch):
+def test_post_webhook_retries_connect_timeout_and_5xx(monkeypatch):
     import notifier.push as p
 
-    calls = {"n": 0}
+    calls = {"n": 0, "timeouts": []}
     monkeypatch.setattr("time.sleep", lambda _s: None)
 
     def flaky_post(url, **kwargs):
         calls["n"] += 1
+        calls["timeouts"].append(kwargs.get("timeout"))
         if calls["n"] == 1:
-            raise requests.exceptions.ReadTimeout("timed out")
+            raise requests.exceptions.ConnectTimeout("connect timed out")
         if calls["n"] == 2:
             return SimpleNamespace(status_code=502, json=lambda: {"msg": "bad gateway"})
         return SimpleNamespace(status_code=200, json=lambda: {"errcode": 0})
@@ -156,6 +157,23 @@ def test_post_webhook_retries_timeout_and_5xx(monkeypatch):
     resp = p._post_webhook("https://qyapi.weixin.qq.com/hook", "企业微信", payload={"a": 1})
     assert resp is not None and resp.status_code == 200
     assert calls["n"] == 3
+    assert all(t == (5, 25) for t in calls["timeouts"])
+
+
+def test_post_webhook_does_not_retry_read_timeout(monkeypatch):
+    import notifier.push as p
+
+    calls = {"n": 0}
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    def slow_post(url, **kwargs):
+        calls["n"] += 1
+        raise requests.exceptions.ReadTimeout("read timed out")
+
+    monkeypatch.setattr(p.requests, "post", slow_post)
+    with pytest.raises(requests.exceptions.ReadTimeout):
+        p._post_webhook("https://sctapi.ftqq.com/SCTxxx.send", "Server酱", form={"title": "t"})
+    assert calls["n"] == 1
 
 
 def test_kdj_cross_risk_preset_shortened_holding_days():

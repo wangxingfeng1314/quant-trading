@@ -98,7 +98,11 @@ def _validate_webhook_config(url: str, channel: str, allow_custom_host: bool = F
 
 
 def _post_webhook(url: str, channel: str, payload: dict = None, form: dict = None, max_retries: int = 2):
-    """统一 POST 出口：禁止自动跟随重定向（防止白名单域名 302 到内网），并对超时/5xx 自动退避重试。"""
+    """统一 POST 出口：禁止自动跟随重定向（防止白名单域名 302 到内网）。
+
+    对 ConnectTimeout / ConnectionError / 5xx 自动退避重试；
+    对 ReadTimeout 不重试（请求已发出，重试会导致 Server酱 等非幂等通道重复推送）。
+    """
     import time
 
     p = urlparse(url or "")
@@ -112,7 +116,8 @@ def _post_webhook(url: str, channel: str, payload: dict = None, form: dict = Non
             return None
     except ValueError:
         pass  # 普通域名，加载时的白名单已校验
-    kwargs = {"timeout": 10, "allow_redirects": False}
+    # (连接超时 5s, 读超时 25s)：给跨境推送回包留足时间
+    kwargs = {"timeout": (5, 25), "allow_redirects": False}
     if payload is not None:
         kwargs["json"] = payload
     if form is not None:
@@ -129,11 +134,14 @@ def _post_webhook(url: str, channel: str, payload: dict = None, form: dict = Non
                 time.sleep(wait_s)
                 continue
             return resp
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+        except requests.exceptions.ReadTimeout:
+            logger.warning(f"{channel} 等待响应超时(ReadTimeout)，对方可能已收到并推送，跳过重试以免重复投递")
+            raise
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as exc:
             if attempt >= attempts - 1:
                 raise
             wait_s = 0.8 * (2 ** attempt)
-            logger.warning(f"{channel} 网络请求异常({type(exc).__name__})，{wait_s:.1f}s 后重试 ({attempt + 1}/{attempts - 1})")
+            logger.warning(f"{channel} 网络连接异常({type(exc).__name__})，{wait_s:.1f}s 后重试 ({attempt + 1}/{attempts - 1})")
             time.sleep(wait_s)
     return None
 
